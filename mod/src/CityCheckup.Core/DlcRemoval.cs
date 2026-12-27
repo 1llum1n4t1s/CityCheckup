@@ -164,7 +164,7 @@ public static class DlcRemoval
     /// <param name="kind">保有 Entity の種類（PrefabRef 以外の経路では使わない）。</param>
     /// <param name="targetMissing">参照先の prefab が欠落しているか。</param>
     /// <param name="canAct">
-    /// 建物・置き物: 単独で消してよいか（ゲームの「削除」ボタンと同じ判定）。ブランド: 付け替え先があるか。
+    /// 建物・置き物: 単独で消してよいか（mod 側の EntityRules.IsDeletable の結果）。ブランド: 付け替え先があるか。
     /// 付属物: 最上位の持ち主に組み直させてよいか（最上位の持ち主の prefab が欠落していない。欠落した持ち主を組み直させると、
     /// 基本ゲームの付属物まで作り直しの対象になるので、そのときは一覧だけにする）。それ以外では使わない。
     /// </param>

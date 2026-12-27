@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Colossal.Serialization.Entities;
 using Colossal.UI.Binding;
 using Game;
+using Game.Input;
 using Game.Rendering;
 using Game.Simulation;
 using Game.UI;
@@ -26,8 +27,12 @@ public sealed partial class PanelUISystem : UISystemBase
     // 表示の更新間隔（実時間の秒）。速度の表示だけはこの間隔で更新する。
     private const float RefreshSeconds = 1f;
 
-    // 職・世帯の集計と、経路探しの区間を締める間隔（実時間の秒）。集計は数十ミリ秒かかるので間を空ける。
+    // 職・世帯の集計と、経路探しの区間を締める間隔（職・世帯は実時間、経路探しは一時停止していない時間の秒）。集計は数十ミリ秒かかるので間を空ける。
     private const float ScanSeconds = 10f;
+
+    // 集計を止めてからこの秒数以内に再開したら、前の結果を次の区間が締まるまで表示し続ける。
+    // 「見に行く」で畳んで戻るたびに 10 秒待たせないため。長く閉じていた後の古い値は出さない。
+    private const float KeepResultSeconds = 60f;
 
     private ValueBinding<string> m_Status = null!;
     private ValueBinding<string> m_Locale = null!;
@@ -45,6 +50,10 @@ public sealed partial class PanelUISystem : UISystemBase
     private int m_DebugScans;
     private float m_NextRefresh;
     private float m_NextScan;
+    private float m_ClosedAt;
+    private ProxyAction? m_ToggleAction;
+    private ValueBinding<int> m_ToggleRequests = null!;
+    private ValueBinding<int> m_CityLoads = null!;
 
     protected override void OnCreate()
     {
@@ -67,6 +76,12 @@ public sealed partial class PanelUISystem : UISystemBase
         m_Locale = new ValueBinding<string>(Group, "locale", UiLanguages.Key(CurrentLanguage()));
         AddBinding(m_Locale);
         AddBinding(new TriggerBinding<bool>(Group, "setOpen", OnSetOpen));
+        // 開閉キーが押された回数。開閉の状態は UI が持つので、増えたことだけを知らせる。
+        m_ToggleRequests = new ValueBinding<int>(Group, "toggleRequests", 0);
+        AddBinding(m_ToggleRequests);
+        // 街を読み込んだ回数。UI は変わったら、前の街で選んだ物や確認中の状態を捨てる。
+        m_CityLoads = new ValueBinding<int>(Group, "cityLoads", 0);
+        AddBinding(m_CityLoads);
         AddBinding(new TriggerBinding<float, float, float>(Group, "jumpTo", OnJumpTo));
         // UI が表示されたことを Player.log で確かめるための合図。画面を見られない環境での動作確認に使う。
         AddBinding(new TriggerBinding<string>(Group, "uiMounted", OnUiMounted));
@@ -96,6 +111,8 @@ public sealed partial class PanelUISystem : UISystemBase
         base.OnGamePreload(purpose, mode);
         // 読み込み中は街のデータがそろっていないので数えない（読み込み画面の間も UI システム自体は動く）。
         m_InGame = false;
+        m_CityLoads.Update(m_CityLoads.value + 1);
+        EnableToggleKey(false);
     }
 
     protected override void OnGameLoadingComplete(Purpose purpose, GameMode mode)
@@ -106,7 +123,9 @@ public sealed partial class PanelUISystem : UISystemBase
         m_DebugLangEn = DebugMarkers.Has("debug-lang-en");
         // 読み込み前に開いていた場合も、読み込み完了の直後に数え直す。
         m_NextScan = 0f;
+        m_ClosedAt = 0f;
         m_Probe.Begin();
+        EnableToggleKey(m_InGame);
         m_Report.Pathfind = null;
         m_Report.Speed = null;
         m_Report.Jobs = null;
@@ -118,6 +137,10 @@ public sealed partial class PanelUISystem : UISystemBase
         if (!m_InGame)
         {
             return;
+        }
+        if (m_ToggleAction is not null && m_ToggleAction.WasPerformedThisFrame())
+        {
+            m_ToggleRequests.Update(m_ToggleRequests.value + 1);
         }
         // SystemBase.Time（シミュレーション時間）と紛らわしいので UnityEngine の実時間を明示する。
         var now = UnityEngine.Time.realtimeSinceStartup;
@@ -140,10 +163,16 @@ public sealed partial class PanelUISystem : UISystemBase
         m_Report.SelectedSpeed = m_Simulation.selectedSpeed;
         m_Report.ActualSpeed = m_Simulation.smoothSpeed;
 
+        // 経路探しと速度の区間は、一時停止していない時間で ScanSeconds 測ってから締める。
+        // 実時間で締めると、止めている間に空の区間で結果が消え、再生直後の一瞬だけで判定してしまう。
+        if (m_Open && m_Probe.RunningSeconds >= ScanSeconds)
+        {
+            (m_Report.Pathfind, m_Report.Speed) = m_Probe.Close();
+        }
+        m_Report.SecondsUntilWindow = m_Open ? UnityEngine.Mathf.CeilToInt(ScanSeconds - (float)m_Probe.RunningSeconds) : null;
         if (m_Open && now >= m_NextScan)
         {
             m_NextScan = now + ScanSeconds;
-            (m_Report.Pathfind, m_Report.Speed) = m_Probe.Close();
             var watch = Stopwatch.StartNew();
             m_Scanner.Fill(m_Report);
             m_Report.ScanMilliseconds = watch.Elapsed.TotalMilliseconds;
@@ -175,14 +204,31 @@ public sealed partial class PanelUISystem : UISystemBase
         }
         m_Open = open;
         m_Probe.Collecting = open;
-        if (open)
+        var now = UnityEngine.Time.realtimeSinceStartup;
+        if (!open)
         {
-            // 開いた直後に職・世帯を数え、経路探しと速度の内訳は次の区間（ScanSeconds 後）から表示する。
-            m_Probe.Begin();
-            m_NextScan = 0f;
-            m_NextRefresh = 0f;
+            m_ClosedAt = now;
+            return;
+        }
+        // 開いた直後に職・世帯を数え、経路探しと速度の内訳は次の区間（ScanSeconds 後）から表示する。
+        m_Probe.Begin();
+        m_NextScan = 0f;
+        m_NextRefresh = 0f;
+        if (now - m_ClosedAt > KeepResultSeconds)
+        {
             m_Report.Pathfind = null;
             m_Report.Speed = null;
+            m_Report.Jobs = null;
+        }
+    }
+
+    /// <summary>開閉キーは街を遊んでいる間だけ効かせる（設定の登録に失敗していれば何もしない）。</summary>
+    private void EnableToggleKey(bool enabled)
+    {
+        m_ToggleAction ??= Mod.Settings?.GetAction(CheckupSettings.ToggleAction);
+        if (m_ToggleAction is not null)
+        {
+            m_ToggleAction.shouldBeEnabled = enabled;
         }
     }
 

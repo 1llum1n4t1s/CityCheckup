@@ -402,7 +402,7 @@ internal sealed class DlcScanner
         {
             var (parent, depth) = stack.Pop();
             // 入れ子は浅い（建物 → 付属物 → その付属物）ので、念のため段数を限る。
-            if (depth >= 8 || !em.HasBuffer<Game.Objects.SubObject>(parent))
+            if (depth >= MaxOwnerDepth || !em.HasBuffer<Game.Objects.SubObject>(parent))
             {
                 continue;
             }

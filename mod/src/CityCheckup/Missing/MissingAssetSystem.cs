@@ -31,8 +31,8 @@ namespace CityCheckup.Missing;
 ///
 /// 消し方: ゲームの情報パネルの「削除」ボタン（ActionsSection.OnDelete）と同じく、EndFrameBarrier で Deleted を付ける。
 /// 付属物（Owner でつながる物）の後始末はゲームの通常の削除処理に任せる。
-/// 単独で消してよいかの判定も同じボタンの条件に合わせる（置き物は自前の持ち主がいない静的な物、建物は付属建物でない物）。
-/// ただし成長型の建物は、欠落していれば作り直されないため、ここでは消してよいものとして扱う。
+/// 単独で消してよいかは EntityRules.IsDeletable で決める（置き物は自前の持ち主がいない静的な物でマップに最初からあった物でないもの、建物は付属建物でない物）。
+/// 成長型の建物も、欠落していれば作り直されないため、消してよいものとして扱う。
 /// 道路・線路とエリアはゲームのツールを通した削除が必要なので、一覧と「見に行く」だけにする。
 ///
 /// 探索は全ての物をたどるので重い。UI の「探す」ボタン（または削除の後）でだけ動かす。
@@ -57,7 +57,13 @@ public sealed partial class MissingAssetSystem : UISystemBase
 
     // 削除を頼んでから探し直すまでのフレーム数。EndFrameBarrier の反映と、付属物の後始末を待つ。
     private const int RescanDelayFrames = 10;
+
+    // 「探す」を押してから走査を始めるまでのフレーム数。走査の間はゲームが止まるので、先に「探しています」を画面に出させる。
+    private const int ScanDelayFrames = 3;
     private int m_RescanCountdown;
+
+    // 一覧の表示名を引いたときの言語。ゲームの言語が変わったら引き直す。
+    private string? m_NamesLocale;
 
     // 動作確認用（DebugMarkers）の進行。
     // 目印は読み込み完了時に 1 回だけ見る（通常の利用で毎フレームファイルを調べないため。DlcRemovalSystem と同じ扱い）。
@@ -103,11 +109,11 @@ public sealed partial class MissingAssetSystem : UISystemBase
             None = new[] { ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Deleted>() },
         });
 
-        m_Binding = new ValueBinding<string>(Group, "missing", m_Result.ToJson(m_State, null));
+        m_Binding = new ValueBinding<string>(Group, "missing", Json());
         AddBinding(m_Binding);
-        AddBinding(new TriggerBinding(Group, "scanMissing", Scan));
+        AddBinding(new TriggerBinding(Group, "scanMissing", OnScanRequested));
         AddBinding(new TriggerBinding<string, int>(Group, "jumpMissing", OnJump));
-        AddBinding(new TriggerBinding<string>(Group, "deleteMissing", OnDelete));
+        AddBinding(new TriggerBinding<string>(Group, "deleteMissing", OnDeleteRequested));
 
         // ゲームの情報パネル（何かを選択したときに左上に出る）と mod のパネルが重なるため、
         // 選択中かどうかを UI に知らせ、選択中は mod のパネルを畳む。ボタンを押すと選択を解いて開き直す。
@@ -124,7 +130,8 @@ public sealed partial class MissingAssetSystem : UISystemBase
         m_Result = new MissingAssets();
         m_State = "idle";
         m_LastDeleted = null;
-        m_Binding.Update(m_Result.ToJson(m_State, m_LastDeleted));
+        m_RescanCountdown = 0;
+        m_Binding.Update(Json());
     }
 
     protected override void OnGameLoadingComplete(Purpose purpose, GameMode mode)
@@ -149,9 +156,49 @@ public sealed partial class MissingAssetSystem : UISystemBase
         m_HasSelection.Update(m_SelectedInfo.selectedEntity != Entity.Null);
         if (m_RescanCountdown > 0 && --m_RescanCountdown == 0)
         {
-            Scan();
+            TryScan();
+        }
+        if (m_NamesLocale != GameNames.Locale)
+        {
+            m_Binding.Update(Json());
         }
         RunDebug();
+    }
+
+    private string Json()
+    {
+        m_NamesLocale = GameNames.Locale;
+        return m_Result.ToJson(m_State, m_LastDeleted, GameNames.Of);
+    }
+
+    /// <summary>「探す」。前の削除の報告を消し、探している表示が出てから走査する。</summary>
+    private void OnScanRequested()
+    {
+        // 走査や削除の途中なら、その後の探し直しに任せる。
+        if (m_RescanCountdown > 0)
+        {
+            return;
+        }
+        m_LastDeleted = null;
+        m_State = "scanning";
+        m_Binding.Update(Json());
+        m_RescanCountdown = ScanDelayFrames;
+    }
+
+    /// <summary>走査が例外になっても、UI が「探しています」のまま止まらないようにする。</summary>
+    private void TryScan()
+    {
+        try
+        {
+            Scan();
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"{Mod.LogPrefix} missing scan failed: {e}");
+            m_Result = new MissingAssets();
+            m_State = "failed";
+            m_Binding.Update(Json());
+        }
     }
 
     private void Scan()
@@ -206,7 +253,7 @@ public sealed partial class MissingAssetSystem : UISystemBase
 
         m_Result = result;
         m_State = "ready";
-        m_Binding.Update(m_Result.ToJson(m_State, m_LastDeleted));
+        m_Binding.Update(Json());
         Debug.Log($"{Mod.LogPrefix} missing scan: {obsolete.Count} obsolete prefabs, {result.TotalInstances} placed");
     }
 
@@ -224,6 +271,15 @@ public sealed partial class MissingAssetSystem : UISystemBase
         if (EntityManager.Exists(entity))
         {
             m_SelectedInfo.SetSelection(entity);
+        }
+    }
+
+    /// <summary>UI からの削除。一覧が出ているとき以外（走査や前の削除の途中）は受け付けない。</summary>
+    private void OnDeleteRequested(string keys)
+    {
+        if (m_State == "ready")
+        {
+            OnDelete(keys);
         }
     }
 
@@ -252,7 +308,7 @@ public sealed partial class MissingAssetSystem : UISystemBase
         }
         m_LastDeleted = count;
         m_State = "deleting";
-        m_Binding.Update(m_Result.ToJson(m_State, m_LastDeleted));
+        m_Binding.Update(Json());
         m_RescanCountdown = RescanDelayFrames;
         Debug.Log($"{Mod.LogPrefix} missing delete: {count} entities");
     }
@@ -278,6 +334,20 @@ public sealed partial class MissingAssetSystem : UISystemBase
         {
             return;
         }
+        try
+        {
+            RunDebugStep(now, delete);
+        }
+        catch (Exception e)
+        {
+            // 段が進まないまま毎フレームやり直さない（削除の段だと、削除を積み直してしまう）。
+            Debug.LogError($"{Mod.LogPrefix} missing debug exception at step {m_DebugStep}: {e}");
+            m_DebugStep = 99;
+        }
+    }
+
+    private void RunDebugStep(float now, bool delete)
+    {
         switch (m_DebugStep)
         {
             case 0:

@@ -28,8 +28,9 @@ internal static class EntityRules
         return em.HasComponent<Edge>(e) ? MissingKind.Net : MissingKind.Area;
     }
 
-    /// <summary>ゲームの情報パネルの「削除」ボタンが使える条件に合わせた判定（成長型の建物だけ緩めている）。</summary>
+    /// <summary>単独で消してよいかの、この mod の判定。ゲームの情報パネルの「移動」ボタンの条件（ActionsSection の moveable）を基にしている。</summary>
     /// <remarks>
+    /// ゲームの条件との違い: 建物は、成長型も、静的な物の印（Static）が無い物やマップに最初からあった物の印（Native）が付いた物も対象にする。
     /// 成長型の建物は、欠落していれば作り直されないため、ここでは消してよいものとして扱う。
     /// 道路・線路とエリアはゲームのツールを通した削除が必要なので消さない。
     /// </remarks>

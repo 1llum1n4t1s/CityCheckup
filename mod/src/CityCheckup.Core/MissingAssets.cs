@@ -44,7 +44,7 @@ public readonly struct MissingInstance
 
     public float Z { get; }
 
-    /// <summary>この mod から単独で消してよいか（ゲームの「削除」ボタンと同じ考え方で判定した結果）。</summary>
+    /// <summary>この mod から単独で消してよいか（mod 側の EntityRules.IsDeletable の結果）。</summary>
     public bool Deletable { get; }
 }
 
@@ -89,9 +89,6 @@ public sealed class MissingGroup
 /// </remarks>
 public sealed class MissingAssets
 {
-    // 1 グループあたり UI へ渡す位置の数。「見に行く」で順に回るのに使う。全件だと JSON が大きくなりすぎる。
-    public const int PositionsPerGroup = 200;
-
     private readonly Dictionary<string, MissingGroup> m_Groups = new(StringComparer.Ordinal);
 
     public static string MakeKey(string prefabType, string prefabName) => prefabType + ":" + prefabName;
@@ -137,9 +134,10 @@ public sealed class MissingAssets
         _ => "area",
     };
 
-    /// <param name="state">UI に見せる状態（idle / ready / deleting）。</param>
+    /// <param name="state">UI に見せる状態（idle / scanning / ready / deleting / failed）。</param>
     /// <param name="lastDeleted">直前の削除で消した数（まだ削除していなければ null）。</param>
-    public string ToJson(string state, int? lastDeleted)
+    /// <param name="displayName">元のアセット名から、ゲーム内の表示名を引く（無ければ null を返す）。</param>
+    public string ToJson(string state, int? lastDeleted, Func<string, string?>? displayName = null)
     {
         var json = new JsonText().BeginObject();
         json.Key("state").Value(state);
@@ -160,15 +158,11 @@ public sealed class MissingAssets
                 .Key("key").Value(g.Key)
                 .Key("type").Value(g.PrefabType)
                 .Key("name").Value(g.PrefabName)
+                .Key("label").Value(displayName?.Invoke(g.PrefabName))
                 .Key("kind").Value(KindKey(g.Kind))
                 .Key("count").Value(g.Instances.Count)
                 .Key("deletable").Value(g.DeletableCount)
-                .Key("positions").BeginArray();
-            foreach (var i in g.Instances.Take(PositionsPerGroup))
-            {
-                json.BeginArray().Value(i.X).Value(i.Y).Value(i.Z).EndArray();
-            }
-            json.EndArray().EndObject();
+                .EndObject();
         }
         json.EndArray();
         return json.EndObject().ToString();

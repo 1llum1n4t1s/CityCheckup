@@ -61,6 +61,9 @@ public sealed partial class DlcRemovalSystem : UISystemBase
     // 持ち主を失った付属物を片付けてから探し直すまでのフレーム数（片付けの Deleted が EndFrameBarrier で反映されるのを待つ）。
     private const int OrphanRescanDelayFrames = 2;
 
+    // 「探す」「取り除く」を押してから重い処理を始めるまでのフレーム数。処理の間はゲームが止まるので、先に処理中の表示を出させる。
+    private const int ScanDelayFrames = 3;
+
     private DlcScanner m_Scanner = null!;
     private PrefabSystem m_Prefabs = null!;
     private CameraUpdateSystem m_Camera = null!;
@@ -86,6 +89,12 @@ public sealed partial class DlcRemovalSystem : UISystemBase
     private string m_State = "idle";
     private bool m_InGame;
     private int m_RescanCountdown;
+
+    // 取り除きを頼まれたコンテンツのキー（処理中の表示が出るのを待っている間だけ入る）。
+    private string? m_PendingRemove;
+
+    // 一覧の表示名を引いたときの言語。ゲームの言語が変わったら引き直す。
+    private string? m_NamesLocale;
 
     // 持ち主の無い（Null・存在しない）静的な付属物。取り除きの直前に控え、探し直しの前に「新しく」持ち主を失った物だけを片付ける。
     // null なら片付けの予定なし。取り除きを続けて頼まれても、片付けが済むまでは控え直さない（1 回目の取り残しを「元から」扱いにしないため）。
@@ -141,9 +150,9 @@ public sealed partial class DlcRemovalSystem : UISystemBase
 
         m_Binding = new ValueBinding<string>(Group, "dlc", Json());
         AddBinding(m_Binding);
-        AddBinding(new TriggerBinding(Group, "scanDlc", Scan));
+        AddBinding(new TriggerBinding(Group, "scanDlc", OnScanRequested));
         AddBinding(new TriggerBinding<string, int>(Group, "jumpDlc", OnJump));
-        AddBinding(new TriggerBinding<string>(Group, "removeDlc", OnRemove));
+        AddBinding(new TriggerBinding<string>(Group, "removeDlc", OnRemoveRequested));
 
         m_CityConfiguration = World.GetOrCreateSystemManaged<CityConfigurationSystem>();
         m_UsedModsBinding = new ValueBinding<string>(Group, "usedMods", UsedModsJson());
@@ -184,6 +193,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         m_Last = null;
         m_State = "idle";
         m_RescanCountdown = 0;
+        m_PendingRemove = null;
         m_OrphansBefore = null;
         m_DebugEnabled = false;
         m_Removed.Clear();
@@ -224,7 +234,12 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         }
         if (m_RescanCountdown > 0 && --m_RescanCountdown == 0)
         {
-            if (m_OrphansBefore is not null)
+            if (m_PendingRemove is { } contentKey)
+            {
+                m_PendingRemove = null;
+                OnRemove(contentKey);
+            }
+            else if (m_OrphansBefore is not null)
             {
                 // 取り除きの後始末: 新しく持ち主を失った付属物を片付け、その反映を待ってから探し直す（状態は removing のまま）。
                 // 後始末が例外になっても探し直しへ進める（UI が「取り除いています」のまま止まらないように）。
@@ -241,8 +256,12 @@ public sealed partial class DlcRemovalSystem : UISystemBase
             }
             else
             {
-                Scan();
+                TryScan();
             }
+        }
+        if (m_NamesLocale != GameNames.Locale)
+        {
+            m_Binding.Update(Json());
         }
         RunDebug();
         RunDebugClearMods();
@@ -261,7 +280,57 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         Debug.Log($"{Mod.LogPrefix} used mods after: {UsedModsView.Describe(m_CityConfiguration.usedMods)} json={UsedModsJson()}");
     }
 
-    private string Json() => DlcView.ToJson(m_State, m_View, m_Predicted, m_PredictedAfter, m_Last);
+    private string Json()
+    {
+        m_NamesLocale = GameNames.Locale;
+        return DlcView.ToJson(m_State, m_View, m_Predicted, m_Last, GameNames.Of);
+    }
+
+    /// <summary>「探す」。前の取り除きの報告を消し、探している表示が出てから走査する。</summary>
+    private void OnScanRequested()
+    {
+        // 走査や取り除きの途中なら、その後の探し直しに任せる。
+        if (m_RescanCountdown > 0)
+        {
+            return;
+        }
+        m_Last = null;
+        m_State = "scanning";
+        m_Binding.Update(Json());
+        m_RescanCountdown = ScanDelayFrames;
+    }
+
+    /// <summary>UI からの取り除き。一覧が出ているとき以外（走査や前の取り除きの途中）は受け付けない。</summary>
+    private void OnRemoveRequested(string contentKey)
+    {
+        if (m_State != "ready")
+        {
+            return;
+        }
+        m_Last = null;
+        m_State = "removing";
+        m_Binding.Update(Json());
+        m_PendingRemove = contentKey;
+        m_RescanCountdown = ScanDelayFrames;
+    }
+
+    /// <summary>走査が例外になっても、UI が処理中のまま止まらないようにする。</summary>
+    private void TryScan()
+    {
+        try
+        {
+            Scan();
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"{Mod.LogPrefix} dlc scan failed: {e}");
+            m_View = Array.Empty<DlcContentView>();
+            m_Predicted = Array.Empty<string>();
+            m_PredictedAfter = Array.Empty<string>();
+            m_State = "failed";
+            m_Binding.Update(Json());
+        }
+    }
 
     private void Scan()
     {
@@ -450,7 +519,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 }
                 if (!em.HasComponent<PrefabRef>(company))
                 {
-                    result.Skipped++;
+                    result.SkippedChanged++;
                     continue;
                 }
                 var companyPrefab = em.GetComponentData<PrefabRef>(company).m_Prefab;
@@ -464,7 +533,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 if (chosen < 0)
                 {
                     // 付け替え先が無ければ Entity.Null にはせず残す（Null は名前表示が壊れる: NameSystem）。
-                    result.Skipped++;
+                    result.SkippedNoBrand++;
                     continue;
                 }
                 c.m_Brand = DlcScanner.ToEntity(candidates[chosen].Brand);
@@ -507,7 +576,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 var e = entities[i];
                 if (!IsTarget(refs[i].m_Prefab))
                 {
-                    result.Skipped++;
+                    result.SkippedChanged++;
                     continue;
                 }
                 var kind = DlcScanner.HolderKindOf(em, e);
@@ -536,7 +605,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                         if (!DlcScanner.CanRebuildOwner(em, e, out var top))
                         {
                             subObjectsOwnerMissing++;
-                            result.Skipped++;
+                            result.SkippedOwnerMissing++;
                             break;
                         }
                         subObjects.Add(e);
@@ -550,7 +619,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                         }
                         else
                         {
-                            result.Skipped++;
+                            result.SkippedAttached++;
                         }
                         break;
                     case DlcHolderKind.Company:
@@ -565,24 +634,12 @@ public sealed partial class DlcRemovalSystem : UISystemBase
 
         // 2. 付属物を消し、最上位の持ち主に組み直させる（ゲームが入れ子を最上位の文脈で組み直すのに合わせる。DlcScanner.TopOwner）。
         var owners = new HashSet<Entity>();
-        // 直接の持ち主が中間の付属物だったもの（中間 → 最上位）。以前は直接の持ち主へ送っていたので、その影響を実機のログで調べるために数える。
-        var intermediates = new Dictionary<Entity, Entity>();
-        var directOwners = new HashSet<Entity>();
         foreach (var e in subObjects)
         {
             var top = subObjectTops[e];
             if (top != Entity.Null)
             {
                 owners.Add(top);
-            }
-            var direct = em.GetComponentData<Owner>(e).m_Owner;
-            if (direct != Entity.Null && em.Exists(direct))
-            {
-                directOwners.Add(direct);
-                if (direct != top)
-                {
-                    intermediates[direct] = top;
-                }
             }
         }
         // 付属物の子孫も一緒に消す（宙に浮いた Owner が残った件の保険。ゲームの連鎖と結果は同じ。DlcScanner.CollectSubObjectTree）。
@@ -610,33 +667,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         }
 
         // 5. 企業 prefab が欠落した企業を転出させる（Game.Simulation.CompanyMoveAwaySystem の MovingAwayJob と同じ手順）。
-        var movedProperties = new HashSet<Entity>();
-        result.MovedAway = MoveAway(buffer, movingAway, rentersUpdated, movedProperties);
-
-        // 調査用: 以前の送り方（直接の持ち主へ送る）なら、中間の付属物とその最上位が同じフレームに両方組み直されていた数。
-        // 上の持ち主（最上位まで）のどれかが、ほかの理由（別の付属物の直接の持ち主、ブランドの付け替え・転出の物件）でも
-        // 送られていた中間の数を数える。
-        var oldTargets = new HashSet<Entity>(directOwners);
-        oldTargets.UnionWith(rebrandedProperties);
-        oldTargets.UnionWith(movedProperties);
-        bool AncestorAlsoUpdated(Entity intermediate)
-        {
-            var a = intermediate;
-            for (var depth = 0; depth < 8 && em.HasComponent<Owner>(a); depth++)
-            {
-                a = em.GetComponentData<Owner>(a).m_Owner;
-                if (a == Entity.Null || !em.Exists(a))
-                {
-                    return false;
-                }
-                if (oldTargets.Contains(a))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        var intermediatesWithAncestorAlsoUpdated = intermediates.Keys.Count(AncestorAlsoUpdated);
+        result.MovedAway = MoveAway(buffer, movingAway, rentersUpdated);
 
         if (m_DebugEnabled)
         {
@@ -697,7 +728,6 @@ public sealed partial class DlcRemovalSystem : UISystemBase
 
         Debug.Log($"{Mod.LogPrefix} dlc remove '{(contentKey.Length > 0 ? contentKey : "(all missing)")}': targets={targets.Count} "
             + $"subObjects={subObjects.Count} subObjectChildren={children} subObjectsOwnerMissing={subObjectsOwnerMissing} owners={owners.Count} "
-            + $"directOwners={directOwners.Count} intermediateOwners={intermediates.Count} intermediatesWithAncestorAlsoUpdated={intermediatesWithAncestorAlsoUpdated} "
             + $"buildingsObjects={deletes.Count} vehicleTrains={vehicles.Count} "
             + $"deleted={result.Deleted} rebranded={result.Rebranded} properties={rebrandedProperties.Count} movedAway={result.MovedAway} "
             + $"rentersUpdated={rentersUpdated.Count} routesCleared={result.RoutesCleared} "
@@ -736,8 +766,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
     /// 持っている車両（OwnedVehicle）を消す。資源・取引の記録は企業の Entity と一緒に消える。物件（建物）は消さない。
     /// </remarks>
     /// <returns>転出させた企業の数。</returns>
-    /// <param name="properties">RentersUpdated を送った物件を足す（調査用のログに使う）。</param>
-    private int MoveAway(EntityCommandBuffer buffer, HashSet<Entity> companies, HashSet<Entity> rentersUpdated, HashSet<Entity> properties)
+    private int MoveAway(EntityCommandBuffer buffer, HashSet<Entity> companies, HashSet<Entity> rentersUpdated)
     {
         var em = EntityManager;
         foreach (var company in companies)
@@ -756,7 +785,6 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 buffer.AddComponent<PropertyToBeOnMarket>(property);
             }
             SendRentersUpdatedOnce(buffer, rentersUpdated, property);
-            properties.Add(property);
         }
         return AddDeleted(buffer, companies.ToList());
     }

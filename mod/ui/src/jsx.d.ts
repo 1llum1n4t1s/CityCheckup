@@ -3,6 +3,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 declare namespace JSX {
   type Element = any;
+  // 自作の部品にも key を渡せるようにする。
+  interface IntrinsicAttributes {
+    key?: string | number;
+  }
   interface IntrinsicElements {
     [name: string]: any;
   }

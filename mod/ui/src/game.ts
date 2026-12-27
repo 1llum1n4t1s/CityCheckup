@@ -14,6 +14,7 @@ export interface ReactLike {
   useState<T>(initial: T): [T, (value: T | ((prev: T) => T)) => void];
   useEffect(effect: () => void | (() => void), deps?: unknown[]): void;
   useMemo<T>(factory: () => T, deps: unknown[]): T;
+  useRef<T>(initial: T): { current: T };
 }
 
 /** ゲームのバインディング値。useValue で React から購読する。 */

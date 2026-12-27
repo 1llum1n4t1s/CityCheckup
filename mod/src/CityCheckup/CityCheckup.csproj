@@ -42,6 +42,8 @@
     <Reference Include="$(GameManaged)\Colossal.UI.Binding.dll" Private="false" />
     <!-- ゲームの言語設定（activeLocaleId）を読んで、パネルを日本語／英語で出し分けるため。 -->
     <Reference Include="$(GameManaged)\Colossal.Localization.dll" Private="false" />
+    <!-- 開閉キーの設定（Game.Input の型が参照している）。 -->
+    <Reference Include="$(GameManaged)\Unity.InputSystem.dll" Private="false" />
   </ItemGroup>
 
   <!-- UI（Bun でビルドした .mjs）があれば DLL と同じ出力先へ置く。 -->

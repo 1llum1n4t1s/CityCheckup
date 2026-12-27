@@ -6,12 +6,14 @@ namespace CityCheckup.Core;
 /// 画面のフレームごとに「シミュレーションがなぜ設定速度より遅いか」の材料を集める。
 /// </summary>
 /// <remarks>
-/// ゲーム（SimulationSystem）は次の 2 つの理由で、設定した速度より遅く進む。
+/// ゲーム（SimulationSystem）は主に次の 3 つの理由で、設定した速度より遅く進む。
 /// 1. 経路探し待ち: 経路探しの結果が予定のフレームまでに届かないと、その 48 フレーム手前から速度を絞り、
 ///    予定のフレームに達すると止まって結果を待つ（PENDING_FRAMES_SPEED_FACTOR = 1/48）。
 ///    ここではゲームと同じ式で絞り具合を計算し、その時間の割合を「経路探し待ち」とする。
 /// 2. シミュレーション処理の重さ: 1 フレームの処理時間（frameDuration）が、設定速度で必要な間隔
 ///    （1 / (60 × 速度) 秒）より長いと追いつけない。
+/// 3. 画面のフレームレート不足: ゲームは画面 1 フレームで進める量を「速度 × 2」（最大 8）までに抑えるので、
+///    約 30 fps を下回ると、処理が軽くても追いつけない。
 /// 一時停止中（設定速度 0）の時間は数えない。
 /// </remarks>
 public sealed class SpeedSampler
@@ -25,9 +27,11 @@ public sealed class SpeedSampler
     private long m_SimFrameSamples;
     private double m_PendingSum;
     private long m_Samples;
-    private long m_RenderFrames;
     private double m_SelectedSpeedTime;
     private double m_ActualSpeedTime;
+
+    /// <summary>今の区間で、一時停止していなかった時間（秒）。</summary>
+    public double RunningSeconds => m_RunningSeconds;
 
     /// <summary>
     /// 経路探しの結果待ちで、ゲームがその瞬間の速度にかけている倍率（0〜1）。ゲームの SimulationSystem と同じ計算。
@@ -52,7 +56,6 @@ public sealed class SpeedSampler
     /// <param name="pendingRequests">結果を待っている経路探しの件数。</param>
     public void Add(double realSeconds, float selectedSpeed, float actualSpeed, double pathfindFactor, double simFrameSeconds, int pendingRequests)
     {
-        m_RenderFrames++;
         if (selectedSpeed <= 0 || realSeconds <= 0)
         {
             return;
@@ -71,7 +74,7 @@ public sealed class SpeedSampler
     }
 
     /// <summary>区間を締めて結果を返し、次の区間を始める。</summary>
-    public SpeedWindow Close(double realSeconds)
+    public SpeedWindow Close()
     {
         var w = new SpeedWindow(
             runningSeconds: m_RunningSeconds,
@@ -80,7 +83,7 @@ public sealed class SpeedSampler
             averageSelectedSpeed: m_RunningSeconds > 0 ? m_SelectedSpeedTime / m_RunningSeconds : double.NaN,
             averageActualSpeed: m_RunningSeconds > 0 ? m_ActualSpeedTime / m_RunningSeconds : double.NaN,
             averagePendingRequests: m_Samples > 0 ? m_PendingSum / m_Samples : double.NaN,
-            framesPerSecond: realSeconds > 0 ? m_RenderFrames / realSeconds : double.NaN);
+            framesPerSecond: m_RunningSeconds > 0 ? m_Samples / m_RunningSeconds : double.NaN);
         Reset();
         return w;
     }
@@ -88,7 +91,7 @@ public sealed class SpeedSampler
     public void Reset()
     {
         m_RunningSeconds = m_ThrottledSeconds = m_SimFrameSecondsSum = m_PendingSum = m_SelectedSpeedTime = m_ActualSpeedTime = 0;
-        m_SimFrameSamples = m_Samples = m_RenderFrames = 0;
+        m_SimFrameSamples = m_Samples = 0;
     }
 }
 
@@ -122,7 +125,7 @@ public sealed class SpeedWindow
     /// <summary>結果を待っている経路探しの平均件数。</summary>
     public double AveragePendingRequests { get; }
 
-    /// <summary>画面の 1 秒あたりのフレーム数。</summary>
+    /// <summary>画面の 1 秒あたりのフレーム数（一時停止していなかった間）。</summary>
     public double FramesPerSecond { get; }
 
     /// <summary>設定速度で必要な、シミュレーション 1 フレームあたりの時間の上限（ミリ秒）。</summary>

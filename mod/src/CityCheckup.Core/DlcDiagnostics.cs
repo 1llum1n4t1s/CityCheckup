@@ -278,8 +278,6 @@ public sealed class DlcDiagnostics
         }
     }
 
-    public IReadOnlyCollection<DlcContent> Contents => m_Contents.Values;
-
     /// <summary>この prefab が参照されたとき、コンテンツへつながるか（数える価値があるか）。</summary>
     public bool IsRelevant(EntityId target) => m_Targets.ContainsKey(target);
 

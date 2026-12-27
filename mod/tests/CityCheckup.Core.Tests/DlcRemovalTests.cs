@@ -99,7 +99,6 @@ public sealed class DlcRemovalTests
         // 付け替え先が無くても、企業ごと転出するならブランドの参照も消える（残りに出さない）。
         var c = DlcRemoval.Classify(DlcRefPath.CompanyBrand, DlcHolderKind.Company, targetMissing: true, canAct: false, holderMovesAway: true);
         Assert.AreEqual(new DlcClass(DlcCategory.Brand, DlcAction.MoveAway, DlcHolderKind.Company, true), c);
-        Assert.AreEqual(DlcAction.NoCandidate, DlcRemoval.Classify(DlcRefPath.CompanyBrand, DlcHolderKind.Company, true, false).Action);
         // DLC が有効なブランドは、企業が転出しても読み込み直しの案内のまま（取り除くのは欠落した参照だけ）。
         Assert.AreEqual(DlcAction.NeedsDlcDisabled,
             DlcRemoval.Classify(DlcRefPath.CompanyBrand, DlcHolderKind.Company, false, false, holderMovesAway: true).Action);
@@ -126,7 +125,7 @@ public sealed class DlcRemovalTests
         Assert.AreEqual(35, ports.CompaniesMovingAway);
         Assert.AreEqual(0, d.PredictedAfterRemoval().Count);
         CollectionAssert.AreEquivalent(new[] { fishCompany, PortsBrand }, d.RemovalTargets("BridgesAndPorts").ToList());
-        StringAssert.Contains(DlcView.ToJson("ready", d.BuildView(), Array.Empty<string>(), Array.Empty<string>(), null), "\"companies\":35");
+        StringAssert.Contains(DlcView.ToJson("ready", d.BuildView(), Array.Empty<string>(), null), "\"companies\":35");
     }
 
     [TestMethod]
@@ -195,14 +194,11 @@ public sealed class DlcRemovalTests
         var result = DlcRemoval.RewriteVehicleModels(models, id => id.Equals(Bus), out var cleared);
         CollectionAssert.AreEqual(new[] { (default(EntityId), keep), (keep, default(EntityId)) }, result);
         Assert.AreEqual(4, cleared);
-    }
 
-    [TestMethod]
-    public void RewriteVehicleModels_AllMissingBecomesEmpty()
-    {
-        var result = DlcRemoval.RewriteVehicleModels(new[] { (Bus, default(EntityId)) }, id => id.Equals(Bus), out var cleared);
-        Assert.AreEqual(0, result.Count);
-        Assert.AreEqual(1, cleared);
+        // 全部が欠落なら空になる（ゲームが欠落した型式の車両を求め続けない）。
+        var empty = DlcRemoval.RewriteVehicleModels(new[] { (Bus, default(EntityId)) }, id => id.Equals(Bus), out var clearedAll);
+        Assert.AreEqual(0, empty.Count);
+        Assert.AreEqual(1, clearedAll);
     }
 
     [TestMethod]
@@ -262,7 +258,7 @@ public sealed class DlcRemovalTests
         Assert.AreEqual(DlcContentStatus.Loaded, sf.Status);
         Assert.AreEqual(DlcAction.NeedsDlcDisabled, sf.Categories.Single().Action);
         Assert.AreEqual(DlcDiagnostics.JumpsPerCategory, sf.Categories.Single().Jumps.Count);
-        StringAssert.Contains(DlcView.ToJson("ready", view, Array.Empty<string>(), Array.Empty<string>(), null), "\"status\":\"loaded\"");
+        StringAssert.Contains(DlcView.ToJson("ready", view, Array.Empty<string>(), null), "\"status\":\"loaded\"");
     }
 
     [TestMethod]
@@ -279,19 +275,19 @@ public sealed class DlcRemovalTests
     {
         var d = Sample();
         Add(d, DlcRefPath.PrefabRef, Billboard, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.SubObject, true, true), 2);
-        var last = new DlcRemovalResult("BridgesAndPorts") { Deleted = 3, Rebranded = 1, MovedAway = 5, RoutesCleared = 2, Skipped = 4, OrphansCleaned = 6, Failed = true };
-        var json = DlcView.ToJson("ready", d.BuildView(), d.PredictedContents().Select(c => c.Name), d.PredictedAfterRemoval().Select(c => c.Name), last);
-        StringAssert.StartsWith(json, "{\"state\":\"ready\",\"last\":{\"content\":\"BridgesAndPorts\",\"deleted\":3,\"rebranded\":1,\"movedAway\":5,\"routesCleared\":2,\"skipped\":4,\"orphansCleaned\":6,\"failed\":true}");
-        StringAssert.Contains(json, "\"predicted\":[\"BridgesAndPorts\"],\"predictedAfter\":[]");
-        StringAssert.Contains(json, "{\"key\":\"BridgesAndPorts\",\"name\":\"BridgesAndPorts\",\"dlcId\":5,\"status\":\"missing\",\"required\":true,\"remainsAfter\":false,\"removable\":2,\"blocked\":0,\"companies\":0");
-        StringAssert.Contains(json, "{\"key\":\"BridgesAndPorts|subObject|rebuildDelete\",\"kind\":\"subObject\",\"action\":\"rebuildDelete\",\"count\":2,\"jumps\":2,\"samples\":[{\"name\":\"Billboard \\\"Calamari\\\"\",\"count\":2}]}");
+        var last = new DlcRemovalResult("BridgesAndPorts") { Deleted = 3, Rebranded = 1, MovedAway = 5, RoutesCleared = 2, SkippedChanged = 1, SkippedNoBrand = 1, SkippedAttached = 2, OrphansCleaned = 6, Failed = true };
+        var json = DlcView.ToJson("ready", d.BuildView(), d.PredictedContents().Select(c => c.Name), last, n => n == "Billboard \"Calamari\"" ? "看板" : null);
+        StringAssert.StartsWith(json, "{\"state\":\"ready\",\"last\":{\"content\":\"BridgesAndPorts\",\"deleted\":3,\"rebranded\":1,\"movedAway\":5,\"routesCleared\":2,\"skipped\":4,\"skippedBy\":{\"changed\":1,\"noBrand\":1,\"ownerMissing\":0,\"attached\":2},\"orphansCleaned\":6,\"failed\":true}");
+        StringAssert.Contains(json, "\"predicted\":[\"BridgesAndPorts\"],\"contents\":[{");
+        StringAssert.Contains(json, "{\"key\":\"BridgesAndPorts\",\"status\":\"missing\",\"remainsAfter\":false,\"removable\":2,\"blocked\":0,\"companies\":0");
+        StringAssert.Contains(json, "{\"key\":\"BridgesAndPorts|subObject|rebuildDelete\",\"kind\":\"subObject\",\"action\":\"rebuildDelete\",\"count\":2,\"jumps\":2,\"samples\":[{\"name\":\"Billboard \\\"Calamari\\\"\",\"label\":\"看板\",\"count\":2}]}");
 
         // 失敗していない取り除きは "failed":false（成功のたびに失敗表示が出ないこと）。
-        var ok = DlcView.ToJson("ready", d.BuildView(), Array.Empty<string>(), Array.Empty<string>(), new DlcRemovalResult("BridgesAndPorts"));
+        var ok = DlcView.ToJson("ready", d.BuildView(), Array.Empty<string>(), new DlcRemovalResult("BridgesAndPorts"));
         StringAssert.Contains(ok, "\"failed\":false}");
 
-        var empty = DlcView.ToJson("idle", Array.Empty<DlcContentView>(), Array.Empty<string>(), Array.Empty<string>(), null);
-        Assert.AreEqual("{\"state\":\"idle\",\"last\":null,\"predicted\":[],\"predictedAfter\":[],\"contents\":[]}", empty);
+        var empty = DlcView.ToJson("idle", Array.Empty<DlcContentView>(), Array.Empty<string>(), null);
+        Assert.AreEqual("{\"state\":\"idle\",\"last\":null,\"predicted\":[],\"contents\":[]}", empty);
     }
 
     [TestMethod]

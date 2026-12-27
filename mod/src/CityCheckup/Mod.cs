@@ -1,5 +1,8 @@
+using System;
+using Colossal.IO.AssetDatabase;
 using Game;
 using Game.Modding;
+using Game.SceneFlow;
 using CityCheckup.Analysis;
 using CityCheckup.Dlc;
 using CityCheckup.Missing;
@@ -20,8 +23,12 @@ public sealed class Mod : IMod
     /// <summary>Player.log でこの mod の行を見分けるための接頭辞。</summary>
     public const string LogPrefix = "[CityCheckup]";
 
+    /// <summary>設定（開閉キー）。登録に失敗したら null で、診断の機能はそのまま使える。</summary>
+    internal static CheckupSettings? Settings { get; private set; }
+
     public void OnLoad(UpdateSystem updateSystem)
     {
+        Settings = RegisterSettings();
         // UI のバインディングは UIUpdate の段で更新する（ゲーム本体の UI システムと同じ段）。
         updateSystem.UpdateAt<PanelUISystem>(SystemUpdatePhase.UIUpdate);
         // 欠落アセットの検出と削除。探す・消すはプレイヤーが UI で選んだときだけ動く。
@@ -38,5 +45,30 @@ public sealed class Mod : IMod
 
     public void OnDispose()
     {
+        Settings?.UnregisterInOptionsUI();
+        Settings = null;
+    }
+
+    private CheckupSettings? RegisterSettings()
+    {
+        try
+        {
+            // ゲームは最後に作った設定を「この mod の設定」として覚えるので、比較用の既定値を先に作る。
+            var defaults = new CheckupSettings(this);
+            var settings = new CheckupSettings(this);
+            settings.RegisterInOptionsUI();
+            var localization = GameManager.instance.localizationManager;
+            // ほかの言語ではゲームが英語の文言を代わりに使う。
+            localization.AddSource("en-US", new CheckupSettingsText(settings, "City Checkup", "Open or close the panel", "Opens or closes the City Checkup panel while you are playing a city."));
+            localization.AddSource("ja-JP", new CheckupSettingsText(settings, "街の診断（City Checkup）", "パネルを開く・閉じる", "街を遊んでいる間に、「街の診断」のパネルを開閉します。"));
+            settings.RegisterKeyBindings();
+            AssetDatabase.global.LoadSettings("CityCheckup", settings, defaults);
+            return settings;
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"{LogPrefix} settings are not available: {e}");
+            return null;
+        }
     }
 }

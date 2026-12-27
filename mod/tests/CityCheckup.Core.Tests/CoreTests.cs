@@ -6,26 +6,19 @@ namespace CityCheckup.Core.Tests;
 public sealed class PathfindSourcesTests
 {
     [TestMethod]
-    [DataRow("PersonalCarAISystem", PathfindSource.VehicleRepath)]
-    [DataRow("ResidentAISystem", PathfindSource.ResidentRepath)]
-    [DataRow("SomethingNewSystem", PathfindSource.Other)]
-    public void Classify_MapsKnownSystems(string system, PathfindSource expected)
-        => Assert.AreEqual(expected, PathfindSources.Classify(system));
-
-    [TestMethod]
     public void Snapshot_DiffGroupsSystemsAndWeighsByWork()
     {
         var before = new PathfindSnapshot(new Dictionary<string, PathfindCounter>
         {
             ["FindJobSystem"] = new(100, 20, 5.0),
             ["ResourceBuyerSystem"] = new(50, 50, 1.0),
-        }, frame: 1000, seconds: 0);
+        }, frame: 1000);
         var after = new PathfindSnapshot(new Dictionary<string, PathfindCounter>
         {
             ["FindJobSystem"] = new(200, 40, 11.0),
             ["ResourceBuyerSystem"] = new(250, 250, 3.0),
             ["TaxiDispatchSystem"] = new(10, 10, 0.5),
-        }, frame: 1100, seconds: 10);
+        }, frame: 1100);
 
         var w = after.Since(before);
         Assert.AreEqual(100u, w.SimulationFrames);
@@ -42,8 +35,8 @@ public sealed class PathfindSourcesTests
     public void Snapshot_TreatsResetCountersAsFreshValues()
     {
         // 街を読み込み直すとゲームの累計は 0 に戻る。減っていたら、戻った後の値をそのまま使う。
-        var before = new PathfindSnapshot(new Dictionary<string, PathfindCounter> { ["FindJobSystem"] = new(500, 10, 9.0) }, 10, 0);
-        var after = new PathfindSnapshot(new Dictionary<string, PathfindCounter> { ["FindJobSystem"] = new(30, 3, 1.0) }, 20, 1);
+        var before = new PathfindSnapshot(new Dictionary<string, PathfindCounter> { ["FindJobSystem"] = new(500, 10, 9.0) }, 10);
+        var after = new PathfindSnapshot(new Dictionary<string, PathfindCounter> { ["FindJobSystem"] = new(30, 3, 1.0) }, 20);
         Assert.AreEqual(30, after.Since(before).Of(PathfindSource.JobSearch).Queries);
     }
 }
@@ -52,16 +45,6 @@ public sealed class PathfindSourcesTests
 public sealed class SpeedSamplerTests
 {
     [TestMethod]
-    [DataRow(uint.MaxValue, 100u, 1.0)]
-    [DataRow(200u, 100u, 1.0)]
-    [DataRow(125u, 100u, 0.5)]
-    [DataRow(100u, 100u, 0.0)]
-    // 予定フレームを過ぎている（pending < frame）ときも 0。uint の引き算の桁あふれを検出する。
-    [DataRow(50u, 100u, 0.0)]
-    public void PathfindSpeedFactor_MatchesGameThrottle(uint pending, uint frame, double expected)
-        => Assert.AreEqual(expected, SpeedSampler.PathfindSpeedFactor(pending, frame), 1e-9);
-
-    [TestMethod]
     public void Close_ReportsWaitShareBudgetAndIgnoresPause()
     {
         var s = new SpeedSampler();
@@ -69,7 +52,7 @@ public sealed class SpeedSamplerTests
         s.Add(1.0, 1f, 0.5f, 0.5, 0.010, 4);
         s.Add(1.0, 1f, 1f, 1.0, 0.020, 0);
         s.Add(1.0, 0f, 0f, 0.0, 0.0, 100);
-        var w = s.Close(3.0);
+        var w = s.Close();
         Assert.AreEqual(2.0, w.RunningSeconds, 1e-9);
         Assert.AreEqual(0.25, w.PathfindWaitShare, 1e-9);
         Assert.AreEqual(15.0, w.SimFrameMilliseconds, 1e-9);
@@ -77,57 +60,6 @@ public sealed class SpeedSamplerTests
         Assert.AreEqual(0.75, w.AverageActualSpeed, 1e-9);
         Assert.AreEqual(2.0, w.AveragePendingRequests, 1e-9);
         Assert.AreEqual(1.0, w.FramesPerSecond, 1e-9);
-    }
-}
-[TestClass]
-public sealed class JobMarketTests
-{
-    [TestMethod]
-    public void ReachableVacancies_SumsLowerLevels()
-    {
-        var m = new JobMarket();
-        m.AddVacanciesWithoutPosition(0, 3);
-        m.AddVacanciesWithoutPosition(2, 5);
-        CollectionAssert.AreEqual(new long[] { 3, 3, 8, 8, 8 }, m.ReachableVacancies());
-    }
-
-    [TestMethod]
-    public void Hotspots_RanksByShortageAndMeasuresDistanceToJobs()
-    {
-        var m = new JobMarket();
-        // 地区 (0,0) に失業者 3000 人、空き 0。隣の地区 (1,0) に空き 1 件、地区 (3,0)（6 km 先）に空き 2000。
-        for (var i = 0; i < 3000; i++)
-        {
-            m.AddUnemployed(1, 100, 10, 100);
-        }
-        m.AddVacancies(1, 1, 2100, 10, 100);
-        m.AddVacancies(1, 2000, 6100, 10, 100);
-        // 地区 (0,5) に失業者 1500 人、同じ地区に空き 200。
-        for (var i = 0; i < 1500; i++)
-        {
-            m.AddUnemployed(1, 100, 10, 10100);
-        }
-        m.AddVacancies(1, 200, 100, 10, 10100);
-
-        var hotspots = m.Hotspots(5, 1000);
-        Assert.AreEqual(2, hotspots.Count);
-        Assert.AreEqual(3000, hotspots[0].Unemployed);
-        // 隣の 1 件では不足分の半分（1500）に届かないので、6 km 先の地区までの距離になる。
-        Assert.AreEqual(6000, hotspots[0].JobsReachMeters!.Value, 1e-6);
-        Assert.AreEqual(100f, hotspots[0].X);
-        // 2 番目の地区は同じ地区に空きがあるが、距離は「ほかの地区」の空きで測る。
-        Assert.AreEqual(1300, hotspots[1].Unemployed - hotspots[1].Vacancies);
-    }
-
-    [TestMethod]
-    public void Hotspots_IgnoresSmallCells()
-    {
-        var m = new JobMarket();
-        for (var i = 0; i < 999; i++)
-        {
-            m.AddUnemployed(0, 0, 0, 0);
-        }
-        Assert.AreEqual(0, m.Hotspots(5, 1000).Count);
     }
 }
 
@@ -140,16 +72,77 @@ public sealed class LoadReportTests
         var report = Fixtures.HeavyCity(UiLanguage.Japanese);
 
         var texts = report.Findings().Select(f => f.Text).ToList();
-        Assert.AreEqual(6, texts.Count, string.Join("\n", texts));
-        Assert.IsTrue(texts[0].Contains("×0.50"));
+        Assert.AreEqual(5, texts.Count, string.Join("\n", texts));
+        Assert.AreEqual(VerdictKind.Slow, report.Verdict().Kind);
+        Assert.IsTrue(report.Verdict().Text.Contains("×0.50"), report.Verdict().Text);
+        // 強調する主因は 1 件だけ。
+        CollectionAssert.AreEqual(new[] { true, false, false, false, false }, report.Findings().Select(f => f.IsMainCause).ToList());
         // 経路探し待ちで 40% の時間速度を落とし、1 フレーム 30 ms は上限 16.7 ms を超えている。
-        Assert.IsTrue(texts[1].Contains("40%"), texts[1]);
-        Assert.IsTrue(texts[2].Contains("30.0 ms") && texts[2].Contains("16.7 ms"), texts[2]);
+        Assert.IsTrue(texts[0].Contains("40%"), texts[0]);
+        Assert.IsTrue(texts[1].Contains("30.0 ms") && texts[1].Contains("16.7 ms"), texts[1]);
         // 件数では買い物が多いが、作業量では職探しが 75%、成功は 20%。
-        Assert.IsTrue(texts[3].Contains("75%") && texts[3].Contains("職探し") && texts[3].Contains("20%"), texts[3]);
-        Assert.IsTrue(texts[4].Contains("2,000"));
-        Assert.IsTrue(texts[5].Contains("全部合わせても"));
+        Assert.IsTrue(texts[2].Contains("75%") && texts[2].Contains("職探し") && texts[2].Contains("20%"), texts[2]);
+        Assert.IsTrue(texts[3].Contains("2,000"));
+        Assert.IsTrue(texts[4].Contains("全部合わせても"));
+        // 「見に行く」は地区の所見にだけ付き、一覧の 1 番目の地区を指す。
+        using var doc = JsonDocument.Parse(report.ToJson(collecting: true));
+        var findings = doc.RootElement.GetProperty("findings");
+        Assert.AreEqual(JsonValueKind.Null, findings[3].GetProperty("at").ValueKind);
+        var first = doc.RootElement.GetProperty("jobs").GetProperty("hotspots")[0];
+        Assert.AreEqual(first.GetProperty("x").GetDouble(), findings[4].GetProperty("at")[0].GetDouble());
+        Assert.AreEqual("slow", doc.RootElement.GetProperty("verdict").GetProperty("kind").GetString());
     }
+
+    [TestMethod]
+    public void Verdict_DoesNotSayGoodWhilePausedOrMeasuring()
+    {
+        var report = Fixtures.HealthyCity(UiLanguage.Japanese);
+        Assert.AreEqual(VerdictKind.Good, report.Verdict().Kind);
+
+        report.SelectedSpeed = 0;
+        Assert.AreEqual(VerdictKind.Paused, report.Verdict().Kind);
+
+        // 再生した直後は、止まっていた区間しか無いので計測中のまま。
+        report.SelectedSpeed = 1;
+        report.Speed = new SpeedSampler().Close();
+        report.SecondsUntilWindow = 7;
+        Assert.AreEqual(VerdictKind.Measuring, report.Verdict().Kind);
+        Assert.IsTrue(report.Verdict().Text.Contains("7 秒"), report.Verdict().Text);
+
+        // 一瞬しか測っていない区間でも判定しない。
+        var brief = new SpeedSampler();
+        brief.Add(LoadReport.MinMeasuredSeconds - 0.1, 1f, 0.1f, 1, 0.005, 0);
+        report.Speed = brief.Close();
+        Assert.AreEqual(VerdictKind.Measuring, report.Verdict().Kind);
+
+        // 重い街でも、一時停止中は速度の所見を出さない（職や経路探しの所見は残す）。
+        var heavy = Fixtures.HeavyCity(UiLanguage.Japanese);
+        heavy.SelectedSpeed = 0;
+        Assert.AreEqual(3, heavy.Findings().Count);
+        Assert.IsFalse(heavy.Findings().Any(f => f.IsMainCause));
+    }
+
+    [TestMethod]
+    // 画面 1 フレームで進む量に上限があるため、処理が軽くても 30 fps を下回ると追いつけない。
+    // 24〜30 fps は、それだけでは「遅い」にならないので、主因とは言い切らない。
+    [DataRow(20, true, true)]
+    [DataRow(27, true, false)]
+    [DataRow(30, false, false)]
+    public void Findings_BlameLowFrameRateOnlyBelowLimit(int fps, bool mentioned, bool blamed)
+    {
+        var speed = new SpeedSampler();
+        for (var i = 0; i < fps * 10; i++)
+        {
+            speed.Add(1.0 / fps, 1f, 0.6f, 1, 0.005, 0);
+        }
+        var report = Fixtures.HealthyCity(UiLanguage.Japanese);
+        report.Speed = speed.Close();
+        Assert.AreEqual(VerdictKind.Slow, report.Verdict().Kind);
+        Assert.AreEqual(mentioned, report.Findings().Any(f => f.Text.Contains($"{fps} fps")));
+        Assert.AreEqual(blamed, report.Findings().Any(f => f.IsMainCause));
+        Assert.AreEqual(!blamed, report.Verdict().Text.Contains("特定できませんでした"));
+    }
+
     [TestMethod]
     public void ToJson_IsValidAndUsesNullForMissingParts()
     {

@@ -51,12 +51,15 @@ public sealed partial class LoadProbeSystem : GameSystemBase
             m_PathfindResults.pendingRequestCount);
     }
 
+    /// <summary>今の区間で、一時停止していなかった時間（秒）。</summary>
+    public double RunningSeconds => m_Speed.RunningSeconds;
+
     /// <summary>区間を始める（パネルを開いたとき・街を読み込んだとき）。</summary>
     public void Begin()
     {
         m_Speed.Reset();
         m_StartSeconds = UnityEngine.Time.realtimeSinceStartup;
-        m_Start = Snapshot(m_StartSeconds);
+        m_Start = Snapshot();
     }
 
     /// <summary>区間を締めて結果を返し、次の区間を始める。まだ始まっていなければ両方 null。</summary>
@@ -68,16 +71,16 @@ public sealed partial class LoadProbeSystem : GameSystemBase
             return (null, null);
         }
         var now = UnityEngine.Time.realtimeSinceStartup;
-        var end = Snapshot(now);
+        var end = Snapshot();
         var pathfind = end.Since(m_Start);
-        var speed = m_Speed.Close(now - m_StartSeconds);
+        var speed = m_Speed.Close();
         m_Start = end;
         m_StartSeconds = now;
         return (pathfind, speed);
     }
 
     /// <summary>ゲームの累計（queryStats）を、依頼元のシステム名ごとにまとめて写し取る。</summary>
-    private PathfindSnapshot Snapshot(double seconds)
+    private PathfindSnapshot Snapshot()
     {
         var bySystem = new Dictionary<string, PathfindCounter>();
         foreach (var pair in m_PathfindResults.queryStats)
@@ -86,6 +89,6 @@ public sealed partial class LoadProbeSystem : GameSystemBase
             var c = new PathfindCounter(pair.Value.m_QueryCount, pair.Value.m_SuccessCount, pair.Value.m_GraphTraversal);
             bySystem[name] = bySystem.TryGetValue(name, out var sum) ? sum.Plus(c) : c;
         }
-        return new PathfindSnapshot(bySystem, m_Simulation.frameIndex, seconds);
+        return new PathfindSnapshot(bySystem, m_Simulation.frameIndex);
     }
 }

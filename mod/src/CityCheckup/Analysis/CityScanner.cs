@@ -60,10 +60,21 @@ internal sealed class CityScanner
         Options = EntityQueryOptions.IncludeDisabledEntities,
     };
 
+    /// <summary>
+    /// 市内の空き職場。ゲームの CountWorkplacesSystem と同じ条件にそろえる。市外への接続（1 か所で最大 600 件の枠を持つ）と
+    /// 倒壊した建物を除かないと、「市内の空き」と地区から職場までの距離に、市内には無い職が混ざる。
+    /// </summary>
     public static EntityQueryDesc WorkplacesDesc() => new()
     {
         All = new[] { ComponentType.ReadOnly<FreeWorkplaces>() },
-        None = new[] { ComponentType.ReadOnly<Temp>(), ComponentType.ReadOnly<Deleted>() },
+        Any = new[] { ComponentType.ReadOnly<PropertyRenter>(), ComponentType.ReadOnly<Building>() },
+        None = new[]
+        {
+            ComponentType.ReadOnly<Game.Objects.OutsideConnection>(),
+            ComponentType.ReadOnly<Destroyed>(),
+            ComponentType.ReadOnly<Temp>(),
+            ComponentType.ReadOnly<Deleted>(),
+        },
     };
 
     public static EntityQueryDesc CitizensDesc() => new()

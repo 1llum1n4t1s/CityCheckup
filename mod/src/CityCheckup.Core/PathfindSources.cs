@@ -62,7 +62,7 @@ public static class PathfindSources
         return PathfindSource.Other;
     }
 
-    /// <summary>UI で使う分類のキー（英字）。表示名は UI 側で日本語にする。</summary>
+    /// <summary>UI で使う分類のキー（英字）。表示名は UI 側（mod/ui/src/i18n.ts の sources）が日英で持つ。</summary>
     public static string Key(PathfindSource source) => source switch
     {
         PathfindSource.JobSearch => "jobSearch",
@@ -106,18 +106,15 @@ public readonly struct PathfindCounter
 /// <summary>ある時点のゲームの累計（システム名ごと）。区間の差を取るために覚えておく。</summary>
 public sealed class PathfindSnapshot
 {
-    public PathfindSnapshot(IReadOnlyDictionary<string, PathfindCounter> bySystem, uint frame, double seconds)
+    public PathfindSnapshot(IReadOnlyDictionary<string, PathfindCounter> bySystem, uint frame)
     {
         BySystem = bySystem;
         Frame = frame;
-        Seconds = seconds;
     }
 
     public IReadOnlyDictionary<string, PathfindCounter> BySystem { get; }
 
     public uint Frame { get; }
-
-    public double Seconds { get; }
 
     /// <summary>
     /// 前の時点から今までの区間の増えた分を、依頼元の分類ごとにまとめる。
@@ -139,26 +136,23 @@ public sealed class PathfindSnapshot
             var source = PathfindSources.Classify(pair.Key);
             bySource[source] = bySource.TryGetValue(source, out var sum) ? sum.Plus(delta) : delta;
         }
-        return new PathfindWindow(bySource, Frame >= before.Frame ? Frame - before.Frame : 0, Seconds - before.Seconds);
+        return new PathfindWindow(bySource, Frame >= before.Frame ? Frame - before.Frame : 0);
     }
 }
 
 /// <summary>締めた 1 区間の経路探しの結果（依頼元の分類ごと）。</summary>
 public sealed class PathfindWindow
 {
-    public PathfindWindow(IReadOnlyDictionary<PathfindSource, PathfindCounter> bySource, uint simulationFrames, double seconds)
+    public PathfindWindow(IReadOnlyDictionary<PathfindSource, PathfindCounter> bySource, uint simulationFrames)
     {
         BySource = bySource;
         SimulationFrames = simulationFrames;
-        Seconds = seconds;
         Total = bySource.Values.Aggregate(new PathfindCounter(0, 0, 0), (a, b) => a.Plus(b));
     }
 
     public IReadOnlyDictionary<PathfindSource, PathfindCounter> BySource { get; }
 
     public uint SimulationFrames { get; }
-
-    public double Seconds { get; }
 
     public PathfindCounter Total { get; }
 

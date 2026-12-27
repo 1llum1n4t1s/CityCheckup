@@ -130,11 +130,20 @@ public sealed class DlcRemovalResult
     /// <summary>車両指定を書き換えた路線の数。</summary>
     public int RoutesCleared { get; set; }
 
-    /// <summary>
-    /// 取り除けなかった参照の数（付け替え先なし・単独で消せない物・最上位の持ち主の prefab が欠落した付属物・
-    /// 照会し直したら状態が変わっていた物）。
-    /// </summary>
-    public int Skipped { get; set; }
+    /// <summary>取り除けなかった参照の数（理由ごとの件数の合計）。</summary>
+    public int Skipped => SkippedChanged + SkippedNoBrand + SkippedOwnerMissing + SkippedAttached;
+
+    /// <summary>取り除く直前に状態が変わっていた物。</summary>
+    public int SkippedChanged { get; set; }
+
+    /// <summary>付け替え先のブランドが無かった企業。</summary>
+    public int SkippedNoBrand { get; set; }
+
+    /// <summary>最上位の持ち主の prefab が欠落している付属物。</summary>
+    public int SkippedOwnerMissing { get; set; }
+
+    /// <summary>単独では消せない建物・置き物（EntityRules.IsDeletable が false。ほかの物の一部、マップに最初からあった物など）。</summary>
+    public int SkippedAttached { get; set; }
 
     /// <summary>
     /// 取り除きの後に新しく持ち主を失った付属物（とその子孫）を片付けた数。取り除きの前から持ち主の無かった物は数えない（触らない）。
@@ -157,17 +166,17 @@ public static class DlcView
         _ => "mixed",
     };
 
-    /// <param name="state">UI に見せる状態（idle / ready / removing）。</param>
+    /// <param name="state">UI に見せる状態（idle / scanning / ready / removing / failed）。</param>
     /// <param name="contents">走査の結果（まだ走査していなければ空）。</param>
     /// <param name="predicted">次の保存で要求されると予測されるコンテンツ名。</param>
-    /// <param name="predictedAfter">取り除ける参照を全部取り除いた後でも要求されるコンテンツ名。</param>
     /// <param name="last">直前の取り除きの結果（まだなら null）。</param>
+    /// <param name="displayName">参照先 prefab の名前から、ゲーム内の表示名を引く（無ければ null を返す）。</param>
     public static string ToJson(
         string state,
         IReadOnlyList<DlcContentView> contents,
         IEnumerable<string> predicted,
-        IEnumerable<string> predictedAfter,
-        DlcRemovalResult? last)
+        DlcRemovalResult? last,
+        Func<string, string?>? displayName = null)
     {
         var json = new JsonText().BeginObject();
         json.Key("state").Value(state);
@@ -185,6 +194,12 @@ public static class DlcView
                 .Key("movedAway").Value(last.MovedAway)
                 .Key("routesCleared").Value(last.RoutesCleared)
                 .Key("skipped").Value(last.Skipped)
+                .Key("skippedBy").BeginObject()
+                .Key("changed").Value(last.SkippedChanged)
+                .Key("noBrand").Value(last.SkippedNoBrand)
+                .Key("ownerMissing").Value(last.SkippedOwnerMissing)
+                .Key("attached").Value(last.SkippedAttached)
+                .EndObject()
                 .Key("orphansCleaned").Value(last.OrphansCleaned)
                 .Key("failed").Value(last.Failed)
                 .EndObject();
@@ -195,22 +210,12 @@ public static class DlcView
             json.Value(name);
         }
         json.EndArray();
-        json.Key("predictedAfter").BeginArray();
-        foreach (var name in predictedAfter)
-        {
-            json.Value(name);
-        }
-        json.EndArray();
         json.Key("contents").BeginArray();
         foreach (var c in contents)
         {
             json.BeginObject()
                 .Key("key").Value(c.Key)
-                .Key("name").Value(c.Content.Name)
-                .Key("dlcId").Value(c.Content.DlcId)
                 .Key("status").Value(StatusKey(c.Status))
-                // 一覧に出るのは次の保存で要求されると予測されたものだけなので、常に true（UI の表示を素直にするため明示する）。
-                .Key("required").Value(true)
                 .Key("remainsAfter").Value(c.RemainsAfter)
                 .Key("removable").Value(c.Removable)
                 .Key("blocked").Value(c.Blocked)
@@ -230,7 +235,7 @@ public static class DlcView
                     .ThenBy(t => t.Name, StringComparer.Ordinal)
                     .Take(DlcDiagnostics.TargetNamesPerCategory))
                 {
-                    json.BeginObject().Key("name").Value(name).Key("count").Value(count).EndObject();
+                    json.BeginObject().Key("name").Value(name).Key("label").Value(displayName?.Invoke(name)).Key("count").Value(count).EndObject();
                 }
                 json.EndArray().EndObject();
             }
