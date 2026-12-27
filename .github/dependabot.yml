@@ -1,5 +1,19 @@
 version: 2
 updates:
+  # GitHub Actions の workflow。根拠: /.github/workflows/*.yml（コミット SHA で固定）
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Tokyo"
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   # Rust ツール（cok-inspector）。根拠: /Cargo.toml, /Cargo.lock
   - package-ecosystem: "cargo"
     directory: "/"

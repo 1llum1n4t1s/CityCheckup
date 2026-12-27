@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # dependabot.yml が更新する3系統（cargo・nuget・bun）を、AGENTS.md のコマンドで検証する。
+  # dependabot.yml が更新する cargo・nuget・bun を、AGENTS.md のコマンドで検証する。
+  # github-actions の更新は、この workflow が使う checkout・setup-dotnet・setup-bun だけを実行して確かめられる。
   validate:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: windows-latest
@@ -33,7 +34,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.5.0'
       - name: Rust build
         run: cargo build --release --locked
       - name: Rust test
