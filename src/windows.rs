@@ -1,8 +1,10 @@
 use cok_inspector::save_data::{CleanupPlan, clean_save, preview_cleanup};
+use std::cell::RefCell;
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 type Handle = isize;
 type Wparam = usize;
@@ -14,6 +16,13 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_SETFONT: u32 = 0x0030;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETFOCUS: u32 = 0x0007;
+// ダイアログでない窓でも IsDialogMessageW が Enter の送り先を尋ねてくる。
+const DM_GETDEFID: u32 = 0x0400;
+const DC_HASDEFID: u32 = 0x534B;
+const SS_NOPREFIX: u32 = 0x0080;
+const COLOR_WINDOWTEXT: i32 = 8;
 const GWLP_USERDATA: i32 = -21;
 const BUTTON_ID: usize = 101;
 const TRACE_ID: usize = 102;
@@ -125,6 +134,15 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, kind: u32) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn GetSysColor(index: i32) -> u32;
+    fn IsDialogMessageW(hwnd: Handle, msg: *const Msg) -> i32;
+    fn SetFocus(hwnd: Handle) -> Handle;
+    fn GetFocus() -> Handle;
+    fn GetDlgItem(hwnd: Handle, id: i32) -> Handle;
+    fn GetDlgCtrlID(hwnd: Handle) -> i32;
+    fn IsChild(parent: Handle, child: Handle) -> i32;
+    fn IsWindowEnabled(hwnd: Handle) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -189,10 +207,19 @@ struct App {
     game_button: Handle,
     save_button: Handle,
     status: Handle,
-    input: Option<PathBuf>,
-    plan: Option<CleanupPlan>,
-    trace: Option<PathBuf>,
-    plugin: Option<PathBuf>,
+    // 窓の手続きは入れ子で呼ばれるので、App は共有参照だけで扱う。
+    // 借用はダイアログや MessageBox をまたいで持たない。
+    input: RefCell<Option<PathBuf>>,
+    plan: RefCell<Option<CleanupPlan>>,
+    trace: RefCell<Option<PathBuf>>,
+    plugin: RefCell<Option<PathBuf>>,
+}
+
+/// 96 DPI を基準にした寸法を、システム DPI の画素数にする。
+/// 宣言している DPI 対応はシステム単位なので、起動中に値は変わらない。
+fn scale(value: i32) -> i32 {
+    let dpi = unsafe { GetDpiForSystem() } as i32;
+    (value * dpi + 48) / 96
 }
 
 fn label(control: Handle, text: impl AsRef<OsStr>) {
@@ -225,21 +252,27 @@ impl App {
         unsafe {
             GetClientRect(self.hwnd, &mut rect);
         }
-        let width = rect.right.max(650);
-        let height = rect.bottom.max(455);
+        let width = rect.right.max(scale(650));
+        let height = rect.bottom.max(scale(455));
         let place = |handle, x, y, w, h| unsafe {
             MoveWindow(handle, x, y, w, h, 1);
         };
-        let margin = 32;
-        place(self.title, margin, 26, width - 230, 43);
-        place(self.open_button, width - 178, 32, 146, 34);
-        place(self.source, margin, 82, width - 64, 30);
+        let margin = scale(32);
+        place(self.title, margin, scale(26), width - scale(230), scale(43));
+        place(
+            self.open_button,
+            width - scale(178),
+            scale(32),
+            scale(146),
+            scale(34),
+        );
+        place(self.source, margin, scale(82), width - scale(64), scale(30));
 
-        let gap = 24;
-        let card = (width - 64 - gap) / 2;
+        let gap = scale(24);
+        let card = (width - scale(64) - gap) / 2;
         let right = margin + card + gap;
         for (group, x) in [margin, right].into_iter().enumerate() {
-            place(self.group_titles[group], x, 131, card, 28);
+            place(self.group_titles[group], x, scale(131), card, scale(28));
         }
         for (index, (x, columns, column)) in [
             (margin, 2, 0),
@@ -253,19 +286,38 @@ impl App {
         {
             let col = card / columns;
             let x = x + column * col;
-            place(self.metrics_labels[index], x, 175, col, 27);
-            place(self.metrics[index], x, 204, col, 52);
+            place(self.metrics_labels[index], x, scale(175), col, scale(27));
+            place(self.metrics[index], x, scale(204), col, scale(52));
         }
 
-        place(self.setup_title, margin, 286, width - 64, 27);
-        place(self.trace_button, margin, 327, card, 39);
-        place(self.game_button, right, 327, card, 39);
-        place(self.status, margin, height - 64, width - 255, 56);
-        place(self.save_button, width - 202, height - 62, 170, 38);
+        place(
+            self.setup_title,
+            margin,
+            scale(286),
+            width - scale(64),
+            scale(27),
+        );
+        place(self.trace_button, margin, scale(327), card, scale(39));
+        place(self.game_button, right, scale(327), card, scale(39));
+        place(
+            self.status,
+            margin,
+            height - scale(64),
+            width - scale(255),
+            scale(56),
+        );
+        place(
+            self.save_button,
+            width - scale(202),
+            height - scale(62),
+            scale(170),
+            scale(38),
+        );
     }
 
     fn refresh(&self) {
-        let values = self.plan.as_ref().map(|p| {
+        let plan = self.plan.borrow();
+        let values = plan.as_ref().map(|p| {
             [
                 p.vehicle_ids.len() as u64,
                 p.pedestrians,
@@ -282,7 +334,7 @@ impl App {
         }
         label(
             self.trace_button,
-            if self.trace.is_some() {
+            if self.trace.borrow().is_some() {
                 "読み込み記録 ✓　変更…"
             } else {
                 "読み込み記録を選ぶ…"
@@ -290,21 +342,20 @@ impl App {
         );
         label(
             self.game_button,
-            if self.plugin.is_some() {
+            if self.plugin.borrow().is_some() {
                 "ゲームの部品 ✓　変更…"
             } else {
                 "ゲームの部品を選ぶ…"
             },
         );
-        let has_changes = self
-            .plan
+        let has_changes = plan
             .as_ref()
             .is_some_and(|p| !p.vehicle_ids.is_empty() || p.pedestrians != 0);
         let (ready, status) = match (
-            self.plan.is_some(),
+            plan.is_some(),
             has_changes,
-            self.trace.is_some(),
-            self.plugin.is_some(),
+            self.trace.borrow().is_some(),
+            self.plugin.borrow().is_some(),
         ) {
             (false, _, _, _) => (false, "まず、右上の「セーブを開く」を押してください。"),
             (_, false, _, _) => (
@@ -323,13 +374,13 @@ impl App {
         };
         label(self.status, status);
         unsafe {
-            EnableWindow(self.trace_button, self.plan.is_some() as i32);
-            EnableWindow(self.game_button, self.plan.is_some() as i32);
+            EnableWindow(self.trace_button, plan.is_some() as i32);
+            EnableWindow(self.game_button, plan.is_some() as i32);
             EnableWindow(self.save_button, ready as i32);
         }
     }
 
-    fn open(&mut self, path: PathBuf) {
+    fn open(&self, path: PathBuf) {
         label(self.status, "セーブを調べています…");
         unsafe {
             UpdateWindow(self.status);
@@ -343,12 +394,13 @@ impl App {
                 );
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 // 同じ名前の記録と、その記録に対応する補助ファイルが揃っている場合だけ選ぶ。
-                self.trace = [format!("{stem}.bin"), format!("snapshot-{stem}.bin")]
+                let trace = [format!("{stem}.bin"), format!("snapshot-{stem}.bin")]
                     .into_iter()
                     .map(|name| path.with_file_name(name))
                     .find(|candidate| candidate.is_file() && stride_path(candidate).is_file());
-                self.input = Some(path);
-                self.plan = Some(plan);
+                self.trace.replace(trace);
+                self.input.replace(Some(path));
+                self.plan.replace(Some(plan));
                 self.refresh();
             }
             Err(error) => {
@@ -364,14 +416,14 @@ impl App {
         }
     }
 
-    fn picker(&mut self) {
+    fn picker(&self) {
         if let Some(path) = self.choose("セーブファイル (*.cok)\0*.cok\0\0", "セーブを開く", false)
         {
             self.open(path);
         }
     }
 
-    fn pick_trace(&mut self) {
+    fn pick_trace(&self) {
         let Some(path) = self.choose(
             "読み込み記録 (*.bin)\0*.bin\0\0",
             "このセーブの読み込み記録を選ぶ",
@@ -386,11 +438,11 @@ impl App {
             );
             return;
         }
-        self.trace = Some(path);
+        self.trace.replace(Some(path));
         self.refresh();
     }
 
-    fn pick_game(&mut self) {
+    fn pick_game(&self) {
         let Some(path) = self.choose(
             "ゲームの部品\0PipelinePlugin.dll\0\0",
             "PipelinePlugin.dll を選ぶ",
@@ -408,7 +460,7 @@ impl App {
             );
             return;
         }
-        self.plugin = Some(path);
+        self.plugin.replace(Some(path));
         self.refresh();
     }
 
@@ -440,9 +492,13 @@ impl App {
     }
 
     fn save(&self) -> Result<(), String> {
-        let (Some(input), Some(plan), Some(trace), Some(plugin)) =
-            (&self.input, &self.plan, &self.trace, &self.plugin)
-        else {
+        // 保存先を選ぶ間も窓は動くので、借用を残さないように複製する。
+        let (Some(input), Some(plan), Some(trace), Some(plugin)) = (
+            self.input.borrow().clone(),
+            self.plan.borrow().clone(),
+            self.trace.borrow().clone(),
+            self.plugin.borrow().clone(),
+        ) else {
             return Err("セーブと、保存に必要なファイルを選んでください。".into());
         };
         let Some(output) = self.choose(
@@ -463,13 +519,13 @@ impl App {
             UpdateWindow(self.status);
         }
         clean_save(
-            input,
+            &input,
             &output,
-            trace,
-            &stride_path(trace),
-            plugin,
+            &trace,
+            &stride_path(&trace),
+            &plugin,
             ids.each_ref().map(String::as_str),
-            Some(plan),
+            Some(&plan),
         )?;
         label(
             self.status,
@@ -485,27 +541,34 @@ impl App {
     }
 }
 
+// 別の窓へ移る前に入力位置があったボタン。戻ったときに同じ場所から Tab で進めるようにする。
+static LAST_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
 unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: Wparam, l: Lparam) -> ResultCode {
-    let app = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App };
+    // 登録するまでは null。
+    let app = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App).as_ref() };
     match msg {
-        WM_SIZE if !app.is_null() => {
-            unsafe {
-                (*app).layout();
+        WM_SIZE => {
+            if let Some(app) = app {
+                app.layout();
             }
             0
         }
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(l as *mut MinMaxInfo) };
-            info.min_track = Point { x: 700, y: 530 };
+            info.min_track = Point {
+                x: scale(700),
+                y: scale(530),
+            };
             0
         }
         WM_CTLCOLORSTATIC => unsafe {
             SetBkMode(w as Handle, 1);
-            SetTextColor(w as Handle, 0x00463822);
+            SetTextColor(w as Handle, GetSysColor(COLOR_WINDOWTEXT));
             GetSysColorBrush(5)
         },
-        WM_COMMAND if !app.is_null() && (w >> 16) & 0xffff == 0 => {
-            let app = unsafe { &mut *app };
+        WM_COMMAND if (w >> 16) & 0xffff == 0 => {
+            let Some(app) = app else { return 0 };
             match w & 0xffff {
                 BUTTON_ID => app.picker(),
                 TRACE_ID => app.pick_trace(),
@@ -520,6 +583,35 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: Wparam, l: Lpar
             }
             0
         }
+        // 下位ワード 0 は非アクティブ化。
+        WM_ACTIVATE if w & 0xffff == 0 => {
+            unsafe {
+                let focus = GetFocus();
+                if IsChild(hwnd, focus) != 0 {
+                    LAST_FOCUS.store(focus, Ordering::Relaxed);
+                }
+            }
+            0
+        }
+        WM_SETFOCUS => {
+            unsafe {
+                let last = LAST_FOCUS.load(Ordering::Relaxed);
+                SetFocus(if last != 0 && IsWindowEnabled(last) != 0 {
+                    last
+                } else {
+                    GetDlgItem(hwnd, BUTTON_ID as i32)
+                });
+            }
+            0
+        }
+        DM_GETDEFID => unsafe {
+            let focus = GetFocus();
+            if IsChild(hwnd, focus) != 0 {
+                ((DC_HASDEFID << 16) | (GetDlgCtrlID(focus) as u32 & 0xffff)) as ResultCode
+            } else {
+                0
+            }
+        },
         WM_DESTROY => {
             unsafe {
                 PostQuitMessage(0);
@@ -557,8 +649,8 @@ pub fn run(initial: Option<PathBuf>) {
             0x00CF0000,
             0x80000000u32 as i32,
             0x80000000u32 as i32,
-            1000,
-            570,
+            scale(1000),
+            scale(570),
             0,
             0,
             instance,
@@ -583,11 +675,16 @@ pub fn run(initial: Option<PathBuf>) {
                 ptr::null_mut(),
             )
         };
-        let mut app = Box::new(App {
+        let app = Box::new(App {
             hwnd,
             title: child("STATIC", "セーブデータ整理", 0, 0),
             open_button: child("BUTTON", "セーブを開く…", 0x10000, BUTTON_ID),
-            source: child("STATIC", "セーブが選ばれていません", 0x4000, 0),
+            source: child(
+                "STATIC",
+                "セーブが選ばれていません",
+                0x4000 | SS_NOPREFIX,
+                0,
+            ),
             group_titles: ["消すもの", "残すもの"].map(|text| child("STATIC", text, 0, 0)),
             metrics: ["—"; 5].map(|text| child("STATIC", text, 0, 0)),
             metrics_labels: [
@@ -602,15 +699,15 @@ pub fn run(initial: Option<PathBuf>) {
             trace_button: child("BUTTON", "", 0x10000, TRACE_ID),
             game_button: child("BUTTON", "", 0x10000, GAME_ID),
             save_button: child("BUTTON", "別名で保存…", 0x10001, CLEANUP_ID),
-            status: child("STATIC", "", 0, 0),
-            input: None,
-            plan: None,
-            trace: None,
-            plugin: None,
+            status: child("STATIC", "", SS_NOPREFIX, 0),
+            input: RefCell::new(None),
+            plan: RefCell::new(None),
+            trace: RefCell::new(None),
+            plugin: RefCell::new(None),
         });
         let font = |height, weight| {
             CreateFontW(
-                height,
+                -scale(height),
                 0,
                 0,
                 0,
@@ -626,9 +723,9 @@ pub fn run(initial: Option<PathBuf>) {
                 wide("Yu Gothic UI").as_ptr(),
             )
         };
-        let regular = font(-17, 400);
-        let heading = font(-23, 650);
-        let large = font(-33, 700);
+        let regular = font(17, 400);
+        let heading = font(23, 650);
+        let large = font(33, 700);
         let fallback = GetStockObject(17);
         for (controls, face) in [
             (
@@ -660,15 +757,20 @@ pub fn run(initial: Option<PathBuf>) {
             }
         }
         app.refresh();
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *app as *mut App) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr::from_ref::<App>(&app) as isize);
         app.layout();
         ShowWindow(hwnd, 1);
         UpdateWindow(hwnd);
+        SetFocus(app.open_button);
         if let Some(path) = initial {
             app.open(path);
         }
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            // Tab・Shift+Tab・Space・Enter でボタンを操作できるようにする。
+            if IsDialogMessageW(hwnd, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

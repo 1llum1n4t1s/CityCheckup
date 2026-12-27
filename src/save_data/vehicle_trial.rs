@@ -5,7 +5,7 @@
 //! 市民の誕生日・乱数値の組（世帯側の記録）で行う。照合に必要な値は試験記録に書き出す。
 
 use super::clean::{put_frame, write_save_copy};
-use super::position::read_save_data;
+use super::garage_trial::{LAYOUT, TRAILER, add_towing, counts_in_garage, garage_totals};
 use super::stride::StrideCodec;
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,45 @@ const TRANSPORTING: u32 = 1;
 const DUMMY_TRAFFIC: u32 = 8;
 const HOME_TARGET: u32 = 0x10;
 const PATH_FAILED: u16 = 2;
+
+/// このモジュールが値を読む固定長コンポーネントの、1件に必要なバイト数。
+fn check_record_size(name: &str, len: usize, count: usize) -> Result<(), String> {
+    let needed = match name {
+        "Game.Common.PseudoRandomSeed" => 2,
+        "Game.Common.Owner"
+        | "Game.Common.Target"
+        | "Game.Vehicles.ParkedCar"
+        | "Game.Citizens.HouseholdMember"
+        | "Game.Citizens.HouseholdPet"
+        | "Game.Citizens.CurrentBuilding"
+        | "Game.Citizens.CurrentTransport"
+        | "Game.Buildings.PropertyRenter"
+        | "Game.Creatures.Resident"
+        | "Game.Creatures.Pet" => 4,
+        "Game.Companies.FreeWorkplaces" => 5,
+        "Game.Pathfind.PathOwner" => 6,
+        "Game.Vehicles.PersonalCar" | "Game.Net.GarageLane" | "Game.Agents.MovingAway" => 8,
+        "Game.Citizens.Citizen" => 10,
+        "Game.Objects.Transform" => 12,
+        "Game.Pathfind.PathInformation" => 24,
+        _ => return Ok(()),
+    };
+    if count != 0 && (!len.is_multiple_of(count) || len / count < needed) {
+        return Err(format!("{name} のレコード長が一致しません"));
+    }
+    Ok(())
+}
+
+fn u16_value(bytes: &[u8]) -> Option<u16> {
+    bytes.try_into().ok().map(u16::from_le_bytes)
+}
+
+fn required<T>(value: Option<T>) -> Result<T, String> {
+    value.ok_or_else(|| "必要なコンポーネントを読み出せません".into())
+}
+
+/// 車庫レーンから建物まで所有者をたどる段数の上限。
+const MAX_OWNER_DEPTH: usize = 16;
 
 /// 1つのアーキタイプ行。フレームを展開したまま持ち、各コンポーネントの範囲を引けるようにする。
 struct Row {
@@ -43,21 +82,21 @@ struct World {
 
 impl World {
     fn load(data: &[u8]) -> Result<Self, String> {
-        let mut reader = BufReader::new(Cursor::new(data));
-        let header = find_first_frame(&mut reader)?;
-        let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-        validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
-        let archetypes = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+        let (mut reader, types, archetypes) = read_layout(Cursor::new(data))?;
         let first = reader.stream_position().map_err(|e| e.to_string())? as usize;
         let mut rows = Vec::with_capacity(archetypes.len());
         for row in archetypes {
             let frame = read_next_frame(&mut reader, MAX_FRAME)?;
+            let count = row.count as usize;
             let mut cursor = frame.as_slice();
             let mut blocks = HashMap::new();
             for &id in &row.types {
                 if types[id].flag != 1 {
                     let start = frame.len() - cursor.len() + 4;
                     let payload = sized_bytes(&mut cursor)?;
+                    if types[id].flag == 2 {
+                        check_record_size(&types[id].name, payload.len(), count)?;
+                    }
                     blocks.insert(id, start..start + payload.len());
                 }
             }
@@ -129,8 +168,8 @@ impl World {
     }
 
     fn u32_of(&self, entity: u32, ty: usize, offset: usize) -> Option<u32> {
-        self.fixed(entity, ty)
-            .map(|b| u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap()))
+        let bytes = self.fixed(entity, ty)?.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     /// 有効・無効だけを保存するコンポーネント（形式17・18）のビット。
@@ -138,7 +177,8 @@ impl World {
         let (r, i) = self.locate(entity)?;
         let row = &self.rows[r];
         let block = row.blocks.get(&ty)?;
-        Some(row.frame[block.start + i / 8] & (1 << (i % 8)) != 0)
+        let byte = row.frame[block.clone()].get(i / 8)?;
+        Some(byte & (1 << (i % 8)) != 0)
     }
 
     fn position(&self, entity: u32, transform: usize) -> Option<[f32; 3]> {
@@ -157,7 +197,8 @@ impl World {
         let mut result = None;
         for i in 0..row.count as usize {
             let count = uint(&mut data).ok()?;
-            let mut targets = Vec::with_capacity(count as usize);
+            // 1件は6バイト以上。件数欄が壊れていても残りより多くは確保しない。
+            let mut targets = Vec::with_capacity((count as usize).min(data.len() / 6));
             for _ in 0..count {
                 let target = u32::from_le_bytes(bytes(&mut data, 4).ok()?.try_into().unwrap());
                 let mode = bytes(&mut data, 1).ok()?[0];
@@ -238,6 +279,9 @@ struct Ids {
     renter: usize,
     /// このセーブに自転車が無ければ型表に載らない。
     bicycle: Option<usize>,
+    /// 牽引トレーラーとその牽引元の参照。トレーラーが無いセーブでは型表に載らない。
+    trailer: Option<usize>,
+    layout: Option<usize>,
 }
 
 impl Ids {
@@ -259,6 +303,8 @@ impl Ids {
             keeper: w.id("Game.Citizens.CarKeeper")?,
             renter: w.id("Game.Buildings.PropertyRenter")?,
             bicycle: w.id("Game.Vehicles.Bicycle").ok(),
+            trailer: w.id(TRAILER).ok(),
+            layout: w.id(LAYOUT).ok(),
         })
     }
 }
@@ -276,6 +322,10 @@ struct Car {
     hidden: bool,
     /// 自転車も PersonalCar を持つ。ゲームは失敗時に自転車を削除するため、車と分けて扱う。
     bicycle: bool,
+    /// 牽引されるトレーラー。
+    trailer: bool,
+    /// トレーラーを牽引している本体。
+    towing: bool,
     position: [f32; 3],
 }
 
@@ -287,11 +337,20 @@ struct Garage {
     center: [f32; 3],
 }
 
+impl Car {
+    /// 1台だけで車庫を移せるか。トレーラーや本体だけを動かすと、相手が取り残される。
+    fn movable(&self) -> bool {
+        !self.trailer && !self.towing
+    }
+}
+
 /// 世帯・市民・車庫の索引。照合と試験コピーの作成で共有する。
 struct Index {
     ids: Ids,
     cars: Vec<Car>,
     garages: HashMap<u32, Garage>,
+    /// レーン → そのレーンを指す駐車中の車の数。牽引トレーラーを除く。ゲームの集計と同じ。
+    parked: HashMap<u32, usize>,
     /// 世帯 → 構成員の市民
     members: HashMap<u32, Vec<u32>>,
 }
@@ -301,19 +360,19 @@ impl Index {
         let ids = Ids::new(w)?;
         let mut cars = Vec::new();
         let mut garages = HashMap::new();
+        let mut parked: HashMap<u32, usize> = HashMap::new();
         let mut members: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut towing = HashSet::new();
         for row in &w.rows {
             let has = |ty| row.types.contains(&ty);
             if has(ids.personal) && has(ids.seed) {
                 for i in 0..row.count {
                     let id = row.start + i;
-                    let state = w.u32_of(id, ids.personal, 4).unwrap();
+                    let state = required(w.u32_of(id, ids.personal, 4))?;
                     cars.push(Car {
                         id,
-                        seed: u16::from_le_bytes(
-                            w.fixed(id, ids.seed).unwrap().try_into().unwrap(),
-                        ),
-                        keeper: w.u32_of(id, ids.personal, 0).unwrap(),
+                        seed: required(w.fixed(id, ids.seed).and_then(u16_value))?,
+                        keeper: required(w.u32_of(id, ids.personal, 0))?,
                         state,
                         household: w.u32_of(id, ids.owner, 0).unwrap_or(NULL),
                         lane: w.u32_of(id, ids.parked, 0).unwrap_or(NULL),
@@ -322,12 +381,26 @@ impl Index {
                             .map(|b| u16::from_le_bytes(b[4..6].try_into().unwrap())),
                         hidden: has(ids.unspawned),
                         bicycle: ids.bicycle.is_some_and(has),
+                        trailer: ids.trailer.is_some_and(has),
+                        towing: false,
                         position: w.position(id, ids.transform).unwrap_or([f32::NAN; 3]),
                     });
                 }
             }
+            if let Some(layout) = ids.layout
+                && has(layout)
+            {
+                let block = &row.frame[required(row.blocks.get(&layout))?.clone()];
+                add_towing(block, row.start, row.count, &mut towing)?;
+            }
+            if has(ids.parked) && counts_in_garage(&row.types, ids.trailer) {
+                for i in 0..row.count {
+                    let lane = required(w.u32_of(row.start + i, ids.parked, 0))?;
+                    *parked.entry(lane).or_default() += 1;
+                }
+            }
             if has(ids.garage) && has(ids.curve) {
-                let encoded = &row.frame[row.blocks[&ids.curve].clone()];
+                let encoded = &row.frame[required(row.blocks.get(&ids.curve))?.clone()];
                 let decoded;
                 let geometry = match w.types[ids.curve].flag {
                     2 => encoded,
@@ -337,9 +410,12 @@ impl Index {
                     }
                     _ => return Err("車庫レーンの形状形式が未対応です".into()),
                 };
+                if geometry.len() != row.count as usize * 48 {
+                    return Err("車庫のレコード長が一致しません".into());
+                }
                 for i in 0..row.count {
                     let id = row.start + i;
-                    let g = w.fixed(id, ids.garage).unwrap();
+                    let g = required(w.fixed(id, ids.garage))?;
                     let at = i as usize * 48;
                     garages.insert(
                         id,
@@ -360,16 +436,20 @@ impl Index {
                 for i in 0..row.count {
                     let id = row.start + i;
                     members
-                        .entry(w.u32_of(id, ids.member, 0).unwrap())
+                        .entry(required(w.u32_of(id, ids.member, 0))?)
                         .or_default()
                         .push(id);
                 }
             }
         }
+        for car in &mut cars {
+            car.towing = towing.contains(&car.id);
+        }
         Ok(Self {
             ids,
             cars,
             garages,
+            parked,
             members,
         })
     }
@@ -381,7 +461,9 @@ impl Index {
         // 乱数値だけでは7万人規模で重なるので、世帯の住まいの座標（整数に丸めた値）を混ぜる。
         let seed = w
             .fixed(citizen, self.ids.citizen)
-            .map(|b| u32::from(u16::from_le_bytes(b[8..10].try_into().unwrap())))?;
+            .and_then(|b| b.get(8..10))
+            .and_then(u16_value)
+            .map(u32::from)?;
         let home = w
             .u32_of(citizen, self.ids.member, 0)
             .and_then(|h| self.home(w, h))
@@ -407,6 +489,10 @@ impl Index {
             .collect();
         people.sort_unstable();
         people
+    }
+
+    fn parked_count(&self, lane: u32) -> usize {
+        self.parked.get(&lane).copied().unwrap_or(0)
     }
 
     fn garage_of(&self, car: &Car) -> Option<&Garage> {
@@ -559,12 +645,16 @@ pub fn write_vehicle_trial(
                 inbound.entry(*g).or_default().push(car);
             }
         }
-        let residents = |g: u32| x.cars.iter().filter(move |c| c.lane == g).count();
         let (full_id, arrivals) = inbound
             .iter()
-            .filter(|(g, _)| x.cars.iter().any(|c| c.lane == **g && c.hidden))
+            .filter(|(g, _)| {
+                x.cars
+                    .iter()
+                    .any(|c| c.lane == **g && c.hidden && !c.trailer)
+            })
             .filter(|(g, _)| x.garages[g].capacity > 0 && x.garages[g].capacity <= 40)
-            .max_by_key(|(g, cars)| (cars.len(), std::cmp::Reverse(x.garages[g].capacity)))
+            // 同点は容量、次に保存IDが小さい車庫にして、実行ごとの結果を同じにする。
+            .max_by_key(|(g, cars)| (cars.len(), std::cmp::Reverse((x.garages[g].capacity, **g))))
             .map(|(g, cars)| (*g, cars.clone()))
             .ok_or("車庫へ向かう走行中の車がありません")?;
         let full = x.garages[&full_id].clone();
@@ -576,17 +666,18 @@ pub fn write_vehicle_trial(
         let template = x
             .cars
             .iter()
-            .find(|c| c.lane == full_id && c.hidden)
+            .find(|c| c.lane == full_id && c.hidden && !c.trailer)
             .unwrap()
             .id;
-        let parking = w.fixed(template, k.parked).unwrap().to_vec();
-        let pose = w.fixed(template, k.transform).unwrap().to_vec();
-        let need = usize::from(full.capacity).saturating_sub(residents(full_id));
+        let parking = required(w.fixed(template, k.parked))?.to_vec();
+        let pose = required(w.fixed(template, k.transform))?.to_vec();
+        let need = usize::from(full.capacity).saturating_sub(x.parked_count(full_id));
         let fillers: Vec<Car> = x
             .cars
             .iter()
             .filter(|c| {
                 c.hidden
+                    && c.movable()
                     && c.lane != full_id
                     && x.garages.contains_key(&c.lane)
                     && unique(c)
@@ -610,9 +701,8 @@ pub fn write_vehicle_trial(
                 &w,
             );
         }
-        // ゲームが満車判定に使う集計値も実数に合わせる。
-        let total = residents(full_id) + fillers.len();
-        w.patch(full_id, k.garage, 4, &(total as u16).to_le_bytes())?;
+        // 集計値の更新に使う (移す前の車庫, 移した先) の組。
+        let mut moves: Vec<(u32, u32)> = fillers.iter().map(|car| (car.lane, full_id)).collect();
 
         // 2. 経路失敗。乗車中と空車を別々に数台ずつ。
         for (group, carrying) in [("fail-carry", true), ("fail-empty", false)] {
@@ -635,30 +725,43 @@ pub fn write_vehicle_trial(
         }
 
         // 3. 家から遠い車庫に置いた駐車車両。空きが十分ある車庫を選び、定員内に収める。
+        // full へ抜いた車の分は、元の車庫の台数から引く。
+        let residents = |g: u32| {
+            x.parked_count(g)
+                .saturating_sub(fillers.iter().filter(|c| c.lane == g).count())
+        };
+        // full へ移した車は姿勢を書き換え済みなので、基準車に使わない。
+        let stays =
+            |c: &Car, g: u32| c.lane == g && c.hidden && !c.trailer && !used.contains(&c.id);
         let far = x
             .garages
             .values()
             .filter(|g| g.id != full_id && usize::from(g.capacity) >= residents(g.id) + 4)
-            .filter(|g| x.cars.iter().any(|c| c.lane == g.id && c.hidden))
-            .max_by_key(|g| usize::from(g.capacity) - residents(g.id))
+            .filter(|g| x.cars.iter().any(|c| stays(c, g.id)))
+            .max_by_key(|g| {
+                (
+                    usize::from(g.capacity) - residents(g.id),
+                    std::cmp::Reverse(g.id),
+                )
+            })
             .cloned()
             .ok_or("空きのある車庫がありません")?;
-        let template = x
-            .cars
-            .iter()
-            .find(|c| c.lane == far.id && c.hidden)
-            .unwrap()
-            .id;
+        let template = x.cars.iter().find(|c| stays(c, far.id)).unwrap().id;
         // 定員内に収まる台数だけ移す（定員超過は前回の試験で別に確認済み）。
         let free = usize::from(far.capacity) - residents(far.id);
-        let parking = w.fixed(template, k.parked).unwrap().to_vec();
-        let pose = w.fixed(template, k.transform).unwrap().to_vec();
+        let parking = required(w.fixed(template, k.parked))?.to_vec();
+        let pose = required(w.fixed(template, k.transform))?.to_vec();
         for (group, kept) in [("far-kept", true), ("far-free", false)] {
             let chosen: Vec<Car> = x
                 .cars
                 .iter()
                 .filter(|c| {
-                    c.lane != NULL && c.lane != far.id && unique(c) && !used.contains(&c.id)
+                    c.lane != NULL
+                        && c.lane != far.id
+                        && c.lane != full_id
+                        && unique(c)
+                        && c.movable()
+                        && !used.contains(&c.id)
                 })
                 // 屋内の車庫から車庫へ移す。路上の表示中の車は非表示の印を足す必要があるため使わない。
                 .filter(|c| c.hidden && x.garages.contains_key(&c.lane))
@@ -685,14 +788,13 @@ pub fn write_vehicle_trial(
                     return Err("表示中の車を車庫へ移すには非表示の印が必要です".into());
                 }
                 record(group, car, Some(far.center), &mut used, &mut tracked, &w);
+                moves.push((car.lane, far.id));
             }
         }
-        let total = residents(far.id)
-            + tracked
-                .iter()
-                .filter(|t| t.group.starts_with("far"))
-                .count();
-        w.patch(far.id, k.garage, 4, &(total as u16).to_le_bytes())?;
+        // 保存値はずれていることがあるので、駐車中の実数を基にする。牽引トレーラーを除く。ゲームの集計と同じ。
+        for (id, total) in garage_totals(&moves, |id| x.parked_count(id)) {
+            w.patch(id, k.garage, 4, &total.to_le_bytes())?;
+        }
 
         writeln!(manifest, "# full={:?} far={:?}", full, far).unwrap();
         for t in &tracked {
@@ -755,7 +857,7 @@ pub fn inspect_vehicle_trial(
                 if garage.is_some() { "garage" } else if car.lane == NULL { "none" } else { "street" },
                 t.garage.is_some_and(|g| near(garage.map(|g| g.center), g)),
                 garage.map_or("-".into(), |g| {
-                    format!("{}/{}/{}", x.cars.iter().filter(|c| c.lane == g.id).count(), g.count, g.capacity)
+                    format!("{}/{}/{}", x.parked_count(g.id), g.count, g.capacity)
                 }),
                 home.map_or("-".into(), |h| format!("{:.0}", distance(h, car.position))),
                 car.hidden,
@@ -808,12 +910,20 @@ pub fn write_people_trial(
             .values()
             .min_by(|a, b| {
                 let target = [1805.464, 605.3842, -4384.997];
-                distance(a.center, target).total_cmp(&distance(b.center, target))
+                distance(a.center, target)
+                    .total_cmp(&distance(b.center, target))
+                    .then(a.id.cmp(&b.id))
             })
             .ok_or("車庫がありません")?
             .id;
         let mut b = lane;
+        let mut depth = 0;
         while let Some(owner) = w.u32_of(b, k.owner, 0).filter(|&o| o != NULL) {
+            // 壊れた入力で所有者が循環しても終わるように、段数を区切る。
+            if depth == MAX_OWNER_DEPTH {
+                return Err("車庫の所有者をたどれません".into());
+            }
+            depth += 1;
             b = owner;
         }
         if !w.has(b, building) {
@@ -831,7 +941,7 @@ pub fn write_people_trial(
             {
                 for i in 0..row.count {
                     let pet = row.start + i;
-                    let household = w.u32_of(pet, pet_record, 0).unwrap();
+                    let household = required(w.u32_of(pet, pet_record, 0))?;
                     let home = w.u32_of(household, k.renter, 0);
                     if home.is_some() && w.u32_of(pet, k.building, 0) == home {
                         pets.entry(household).or_default().push(pet);
@@ -851,7 +961,7 @@ pub fn write_people_trial(
             }
             for i in 0..row.count {
                 let citizen = row.start + i;
-                let household = w.u32_of(citizen, k.member, 0).unwrap();
+                let household = required(w.u32_of(citizen, k.member, 0))?;
                 let home = w.u32_of(household, k.renter, 0);
                 let at_home = home.is_some() && w.u32_of(citizen, k.building, 0) == home;
                 let far = x
@@ -882,7 +992,7 @@ pub fn write_people_trial(
             writeln!(
                 manifest,
                 "{group} {} {} {moved_pets} {}",
-                x.person(&w, *citizen).unwrap(),
+                required(x.person(&w, *citizen))?,
                 household_key(&x, &w, *household),
                 fmt_point(x.home(&w, *household))
             )
@@ -920,7 +1030,10 @@ pub fn inspect_people_trial(input: &Path, plugin: &Path, manifest: &str) -> Resu
         .ok_or("試験記録に B がありません")?;
     let mut citizens = HashMap::new();
     let mut households = HashMap::new();
-    for (&household, members) in &x.members {
+    // 識別値が重なったときに選ぶ相手が変わらないように、世帯の順を固定する。
+    let mut ordered: Vec<_> = x.members.iter().collect();
+    ordered.sort_unstable_by_key(|(household, _)| **household);
+    for (&household, members) in ordered {
         households.insert(household_key(&x, &w, household), household);
         for &m in members {
             if let Some(p) = x.person(&w, m) {
@@ -931,7 +1044,7 @@ pub fn inspect_people_trial(input: &Path, plugin: &Path, manifest: &str) -> Resu
     let mut pets: HashMap<u32, Vec<u32>> = HashMap::new();
     for row in w.rows.iter().filter(|r| r.types.contains(&pet_record)) {
         for i in 0..row.count {
-            pets.entry(w.u32_of(row.start + i, pet_record, 0).unwrap())
+            pets.entry(required(w.u32_of(row.start + i, pet_record, 0))?)
                 .or_default()
                 .push(row.start + i);
         }
@@ -950,7 +1063,7 @@ pub fn inspect_people_trial(input: &Path, plugin: &Path, manifest: &str) -> Resu
                 .locate(c)
                 .is_some_and(|(r, _)| w.rows[r].types.contains(&k.unspawned));
             // 実体の乱数値・乗車の有無・家までの距離・行き先が家かどうかも示す。
-            let seed = w.fixed(c, k.seed).map_or(0, |b| u16::from_le_bytes(b.try_into().unwrap()));
+            let seed = w.fixed(c, k.seed).and_then(u16_value).unwrap_or(0);
             let riding = w.fixed(c, vehicle).is_some();
             let to_home = w
                 .u32_of(c, target, 0)
@@ -1074,20 +1187,15 @@ fn creatures(w: &World, x: &Index) -> Result<HashMap<(u64, u16, bool), &'static 
             let Some(creature) = w.u32_of(owner, transport, 0) else {
                 continue;
             };
-            let Some(seed) = w.fixed(creature, x.ids.seed) else {
+            let Some(seed) = w.fixed(creature, x.ids.seed).and_then(u16_value) else {
                 continue;
             };
-            let seed = u16::from_le_bytes(seed.try_into().unwrap());
             let ident = if is_citizen {
                 u64::from(x.person(w, owner).unwrap_or(0))
             } else {
                 // 世帯ペットは HouseholdPet の先頭4バイトが世帯。世帯の構成員の識別値をまとめて使う。
                 let household = w.u32_of(owner, pet_record, 0).unwrap_or(NULL);
-                x.household_people(w, household)
-                    .iter()
-                    .fold(0xcbf29ce484222325u64, |h, p| {
-                        (h ^ u64::from(*p)).wrapping_mul(0x100000001b3)
-                    })
+                household_key(x, w, household)
             };
             let flags = if is_citizen {
                 w.u32_of(creature, resident, 0)
@@ -1172,11 +1280,7 @@ pub fn save_sizes(input: &Path) -> Result<String, String> {
     }
     drop(zip);
     let data = read_save_data(input)?;
-    let mut reader = BufReader::new(Cursor::new(data.as_slice()));
-    let header = find_first_frame(&mut reader)?;
-    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-    validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
-    let rows = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    let (mut reader, types, rows) = read_layout(Cursor::new(data.as_slice()))?;
     let first = reader.stream_position().map_err(|e| e.to_string())? as usize;
     // 型ごと: (実体数, 展開バイト, 按分した圧縮バイト)
     let mut by_type: HashMap<usize, (u64, u64, f64)> = HashMap::new();
@@ -1223,7 +1327,10 @@ pub fn save_sizes(input: &Path) -> Result<String, String> {
     let mut frames = Vec::new();
     while let Ok(h) = FrameHeader::read(&mut reader) {
         let pos = reader.stream_position().map_err(|e| e.to_string())? as usize;
-        if h.packed == 0 || pos + h.packed > data.len() || data[pos..pos + 4] != ZSTD_MAGIC {
+        if h.packed == 0
+            || pos + h.packed > data.len()
+            || data.get(pos..pos + 4) != Some(&ZSTD_MAGIC[..])
+        {
             break;
         }
         frames.push((frames.len(), h.raw, h.packed));
@@ -1244,7 +1351,7 @@ pub fn save_sizes(input: &Path) -> Result<String, String> {
         writeln!(out, "  #{i:<5} 圧縮{packed:>11} 展開{raw:>11}").unwrap();
     }
     let mut list: Vec<_> = by_type.into_iter().collect();
-    list.sort_by(|a, b| b.1.2.total_cmp(&a.1.2));
+    list.sort_by(|a, b| b.1.2.total_cmp(&a.1.2).then(a.0.cmp(&b.0)));
     writeln!(out, "\n== 実体データの型別（圧縮サイズは按分の近似）上位40").unwrap();
     for (id, (count, raw, packed)) in list.iter().take(40) {
         writeln!(
@@ -1294,7 +1401,7 @@ pub fn moving_away_report(input: &Path) -> Result<String, String> {
         }
         for i in 0..row.count {
             let c = row.start + i;
-            let Some(slot) = households.get_mut(&w.u32_of(c, member, 0).unwrap()) else {
+            let Some(slot) = households.get_mut(&required(w.u32_of(c, member, 0))?) else {
                 continue;
             };
             let state = w
@@ -1401,7 +1508,7 @@ pub fn citizen_categories(input: &Path) -> Result<String, String> {
         }
     }
     let mut list: Vec<_> = counts.into_iter().collect();
-    list.sort_by_key(|e| std::cmp::Reverse(e.1.0));
+    list.sort_by_key(|e| (std::cmp::Reverse(e.1.0), e.0));
     let mut out = String::new();
     for (kind, (n, t, s)) in list {
         writeln!(
@@ -1618,7 +1725,7 @@ pub fn path_demand(input: &Path) -> Result<String, String> {
         }
     }
     let mut rows: Vec<_> = table.into_iter().collect();
-    rows.sort_by_key(|(_, v)| std::cmp::Reverse(v[1] + v[2]));
+    rows.sort_by(|a, b| (b.1[1] + b.1[2], &a.0).cmp(&(a.1[1] + a.1[2], &b.0)));
     let mut out = String::from("  経路待ち  作り直し待ち    失敗      件数  種類\n");
     for ((label, kind), v) in rows.iter().take(40) {
         writeln!(

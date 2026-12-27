@@ -2,10 +2,8 @@ use super::clean::{put_archetype, put_frame, write_save_copy};
 use super::stride::StrideCodec;
 use super::*;
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{Cursor, Seek};
 use std::path::Path;
-use zip::ZipArchive;
 
 const VEHICLE: u8 = 1;
 const PARKED: u8 = 2;
@@ -128,12 +126,7 @@ fn visit(
     grid: Option<&PositionGrid>,
     region: Option<&PositionRegion>,
 ) -> Result<(PositionReport, Vec<u8>), String> {
-    let mut reader = BufReader::new(Cursor::new(data));
-    let header = find_first_frame(&mut reader)?;
-    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-    let systems = read_next_frame(&mut reader, MAX_TABLE)?;
-    validate_systems(&systems)?;
-    let rows = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    let (mut reader, types, rows) = read_layout(Cursor::new(data))?;
     let first_frame = reader.stream_position().map_err(|e| e.to_string())? as usize;
     let mut output = if grid.is_some() {
         data[..first_frame].to_vec()
@@ -252,19 +245,6 @@ fn visit(
     Ok((report, output))
 }
 
-pub(super) fn read_save_data(input: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(input).map_err(|e| e.to_string())?;
-    let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let name = crate::archive::find_entry_name(&zip, ".SaveGameData")
-        .ok_or("SaveGameData がありません")?;
-    let mut data = Vec::new();
-    zip.by_name(&name)
-        .map_err(|e| e.to_string())?
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    Ok(data)
-}
-
 pub fn inspect_positions(
     input: &Path,
     region: Option<&PositionRegion>,
@@ -283,11 +263,7 @@ pub fn inspect_destinations(
     region.validate()?;
     let codec = StrideCodec::open(plugin)?;
     let data = read_save_data(input)?;
-    let mut reader = BufReader::new(Cursor::new(data));
-    let header = find_first_frame(&mut reader)?;
-    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-    validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
-    let rows = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    let (mut reader, types, rows) = read_layout(Cursor::new(data))?;
     let mut report = DestinationReport::default();
     let mut candidate_parking_ids = HashSet::new();
     let mut parked_lane_ids = Vec::new();

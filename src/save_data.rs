@@ -1,5 +1,8 @@
 use std::fmt::Write as _;
-use std::io::{self, BufReader, Read};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek};
+use std::path::Path;
+use zip::ZipArchive;
 mod clean;
 mod garage_trial;
 mod vehicle_trial;
@@ -114,11 +117,7 @@ fn short_name(name: &str) -> &str {
 }
 
 pub fn analyze(reader: impl Read) -> Result<Report, String> {
-    let mut reader = BufReader::new(reader);
-    let header = find_first_frame(&mut reader)?;
-    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-    validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
-    let archetypes = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    let (mut reader, types, archetypes) = read_layout(reader)?;
     let mut report = Report {
         counts: [0; 4],
         references: Default::default(),
@@ -141,6 +140,36 @@ pub fn analyze(reader: impl Read) -> Result<Report, String> {
         result.map_err(|e| format!("アーキタイプ {index}: {e}"))?;
     }
     Ok(report)
+}
+
+type SaveLayout<R> = (BufReader<R>, Vec<Component>, Vec<Archetype>);
+
+/// 先頭の型表・システム表・アーキタイプ表を読む。返す reader は最初の行のフレームを指す。
+fn read_layout<R: Read>(reader: R) -> Result<SaveLayout<R>, String> {
+    let mut reader = BufReader::new(reader);
+    let header = find_first_frame(&mut reader)?;
+    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
+    validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
+    let rows = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    Ok((reader, types, rows))
+}
+
+fn extract<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    zip.by_name(name)
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+/// `.cok` から展開した SaveGameData を読み出す。
+fn read_save_data(input: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(input).map_err(|e| e.to_string())?;
+    let mut zip = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let name = crate::archive::find_entry_name(&zip, ".SaveGameData")
+        .ok_or("SaveGameData がありません")?;
+    extract(&mut zip, &name)
 }
 
 // セーブによってヘッダーの長さが異なる。Zstdの直前にある2つのサイズから最初の表を読む。
@@ -315,14 +344,18 @@ fn parse_types(mut data: &[u8]) -> Result<Vec<Component>, String> {
     Ok(components)
 }
 
-fn validate_systems(mut data: &[u8]) -> Result<(), String> {
+/// システム表を検査し、アセンブリ名を除いたシステム名を保存順に返す。
+fn validate_systems(mut data: &[u8]) -> Result<Vec<&str>, String> {
     let count = uint(&mut data)?;
+    let mut names = Vec::new();
     for _ in 0..count {
         let mut record = sized_bytes(&mut data)?;
-        std::str::from_utf8(sized_bytes(&mut record)?).map_err(|e| e.to_string())?;
+        let name = std::str::from_utf8(sized_bytes(&mut record)?).map_err(|e| e.to_string())?;
+        names.push(name.split_once(',').map_or(name, |(name, _)| name));
         require_end(record)?;
     }
-    require_end(data)
+    require_end(data)?;
+    Ok(names)
 }
 
 fn parse_archetypes(mut data: &[u8], types: &[Component]) -> Result<Vec<Archetype>, String> {
@@ -348,6 +381,10 @@ fn parse_archetypes(mut data: &[u8], types: &[Component]) -> Result<Vec<Archetyp
             types: ids,
         });
         start += u64::from(count);
+        // 保存IDは32ビットで扱うので、超える件数は壊れた表とみなす。
+        if start > u64::from(u32::MAX) {
+            return Err("保存IDの範囲を超えています".into());
+        }
     }
     require_end(data)?;
     Ok(rows)

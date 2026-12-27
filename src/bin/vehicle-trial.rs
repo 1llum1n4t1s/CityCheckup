@@ -6,6 +6,8 @@ use cok_inspector::save_data::{
     rekey_manifest, save_sizes, write_people_trial, write_vehicle_trial,
 };
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 
 fn run(args: &[OsString]) -> Result<(), String> {
@@ -66,19 +68,14 @@ fn run(args: &[OsString]) -> Result<(), String> {
     ] = args
         && mode == "--write"
     {
-        let manifest_path = Path::new(manifest);
-        if manifest_path.exists() {
-            return Err("試験記録の出力先がすでに存在します".into());
-        }
-        let text = write_vehicle_trial(
-            Path::new(input),
-            Path::new(output),
-            Path::new(plugin),
-            [package, data, metadata, texture].map(|id| id.to_str().unwrap_or("")),
-        )?;
-        std::fs::write(manifest_path, &text).map_err(|e| e.to_string())?;
-        print!("{text}");
-        return Ok(());
+        return record_trial(Path::new(manifest), Path::new(output), || {
+            write_vehicle_trial(
+                Path::new(input),
+                Path::new(output),
+                Path::new(plugin),
+                [package, data, metadata, texture].map(|id| id.to_str().unwrap_or("")),
+            )
+        });
     }
     if let [mode, input, plugin, manifest] = args
         && mode == "--check"
@@ -103,19 +100,14 @@ fn run(args: &[OsString]) -> Result<(), String> {
     ] = args
         && mode == "--write-people"
     {
-        let manifest_path = Path::new(manifest);
-        if manifest_path.exists() {
-            return Err("試験記録の出力先がすでに存在します".into());
-        }
-        let text = write_people_trial(
-            Path::new(input),
-            Path::new(output),
-            Path::new(plugin),
-            [package, data, metadata, texture].map(|id| id.to_str().unwrap_or("")),
-        )?;
-        std::fs::write(manifest_path, &text).map_err(|e| e.to_string())?;
-        print!("{text}");
-        return Ok(());
+        return record_trial(Path::new(manifest), Path::new(output), || {
+            write_people_trial(
+                Path::new(input),
+                Path::new(output),
+                Path::new(plugin),
+                [package, data, metadata, texture].map(|id| id.to_str().unwrap_or("")),
+            )
+        });
     }
     if let [mode, input, plugin, manifest] = args
         && mode == "--check-people"
@@ -156,13 +148,49 @@ fn run(args: &[OsString]) -> Result<(), String> {
         "vehicle-trial --probe <入力> <基準の型> [<型>...]\n",
         "vehicle-trial --write <入力> <出力cok> <PipelinePlugin.dll> <試験記録> <CID 4つ>\n",
         "vehicle-trial --check <入力> <PipelinePlugin.dll> <試験記録>\n",
-        "vehicle-trial --creatures <元セーブ> <自動保存> <PipelinePlugin.dll>
-",
-        "vehicle-trial --write-people <入力> <出力cok> <PipelinePlugin.dll> <試験記録> <CID 4つ>
-",
-        "vehicle-trial --check-people <入力> <PipelinePlugin.dll> <試験記録>",
+        "vehicle-trial --write-people <入力> <出力cok> <PipelinePlugin.dll> <試験記録> <CID 4つ>\n",
+        "vehicle-trial --check-people <入力> <PipelinePlugin.dll> <試験記録>\n",
+        "vehicle-trial --rekey <試験コピー> <PipelinePlugin.dll> <試験記録>\n",
+        "vehicle-trial --creatures <元セーブ> <自動保存> <PipelinePlugin.dll>\n",
+        "vehicle-trial --count <入力> [<型>[+<型>|-<型>...]...]\n",
+        "vehicle-trial --jobs <入力>\n",
+        "vehicle-trial --path-demand <入力>\n",
+        "vehicle-trial --citizens <入力>\n",
+        "vehicle-trial --moving-away <入力>\n",
+        "vehicle-trial --sizes <入力>",
     )
     .into())
+}
+
+/// 試験コピーを書き出し、照合に使う試験記録を画面と新しいファイルへ残す。
+/// 記録で出力セーブや既存のファイルを上書きしないようにする。
+fn record_trial(
+    manifest: &Path,
+    output: &Path,
+    write: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    // Windows はパスの大文字小文字を区別しないので、絶対パスを小文字にそろえて比べる。
+    let normalize = |path: &Path| {
+        std::path::absolute(path)
+            .map(|path| path.to_string_lossy().to_lowercase())
+            .map_err(|e| e.to_string())
+    };
+    let (record, save) = (normalize(manifest)?, normalize(output)?);
+    if record == save || record == format!("{save}.cid") {
+        return Err("試験記録の出力先が出力セーブと同じです".into());
+    }
+    if manifest.exists() {
+        return Err("試験記録の出力先がすでに存在します".into());
+    }
+    let text = write()?;
+    // 記録の保存に失敗しても内容が残るよう、先に画面へ出す。
+    print!("{text}");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(manifest)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .map_err(|e| format!("試験記録を保存できませんでした: {e}"))
 }
 
 fn main() {

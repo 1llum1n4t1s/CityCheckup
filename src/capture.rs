@@ -30,7 +30,8 @@ pub struct CapturedReference {
 }
 
 impl CapturedReference {
-    // 指紋は照合の候補を狭める用途。書き換えの前には記録した値と実バイトも照合する。
+    // 指紋は照合の候補を狭める用途。実セーブの参照が記録と合うことを確かめるテストで使う。
+    #[cfg(test)]
     pub fn matches_payload(&self, payload: &[u8]) -> bool {
         let Some(bytes) = payload
             .get(self.offset as usize..)

@@ -12,7 +12,10 @@ namespace SaveOptimizerCapture
         private static BinaryWriter strideWriter;
         private static Timer timer;
         private static long count;
-        private static bool disabled;
+        private static volatile bool disabled;
+        // このプロセスが CreateNew で作れたファイルだけを持つ。失敗時に消してよい対象。
+        private static string writerPath;
+        private static string stridePath;
 
         public static void Record(NativeArray<byte> buffer, int offset, int id)
         {
@@ -24,11 +27,9 @@ namespace SaveOptimizerCapture
                 ulong hash = Fingerprint(buffer);
                 lock (Gate)
                 {
-                    if (writer == null)
-                    {
-                        if (!Open())
-                            return;
-                    }
+                    // 待っている間に別のスレッドが中止したときは、記録を作り直さない。
+                    if (disabled || (writer == null && !Open()))
+                        return;
                     writer.Write(hash);
                     writer.Write(buffer.Length);
                     writer.Write(offset);
@@ -39,8 +40,7 @@ namespace SaveOptimizerCapture
             }
             catch (Exception error)
             {
-                disabled = true;
-                Console.Error.WriteLine("SaveOptimizer reference capture stopped: " + error);
+                Abort("reference capture", error);
             }
         }
 
@@ -54,7 +54,7 @@ namespace SaveOptimizerCapture
                 ulong childHash = Fingerprint(child);
                 lock (Gate)
                 {
-                    if (writer == null && !Open())
+                    if (disabled || (writer == null && !Open()))
                         return;
                     strideWriter.Write(before);
                     strideWriter.Write(source.Length);
@@ -67,8 +67,7 @@ namespace SaveOptimizerCapture
             }
             catch (Exception error)
             {
-                disabled = true;
-                Console.Error.WriteLine("SaveOptimizer stride capture stopped: " + error);
+                Abort("stride capture", error);
             }
         }
 
@@ -94,7 +93,9 @@ namespace SaveOptimizerCapture
                 return false;
             }
             writer = NewWriter(path, 0x31524353);
+            writerPath = path;
             strideWriter = NewWriter(path + ".stride", 0x32534353);
+            stridePath = path + ".stride";
             timer = new Timer(delegate { Flush(null, null); }, null, 1000, 1000);
             AppDomain.CurrentDomain.ProcessExit += Flush;
             return true;
@@ -109,13 +110,69 @@ namespace SaveOptimizerCapture
 
         private static void Flush(object sender, EventArgs args)
         {
+            try
+            {
+                lock (Gate)
+                {
+                    if (writer != null)
+                        writer.Flush();
+                    if (strideWriter != null)
+                        strideWriter.Flush();
+                    GC.KeepAlive(timer);
+                }
+            }
+            catch (Exception error)
+            {
+                Abort("capture flush", error);
+            }
+        }
+
+        // 途中で欠けた記録は、完全な記録と見分けがつかないまま使えてしまうので残さない。
+        private static void Abort(string what, Exception cause)
+        {
             lock (Gate)
             {
-                if (writer != null)
-                    writer.Flush();
-                if (strideWriter != null)
-                    strideWriter.Flush();
-                GC.KeepAlive(timer);
+                disabled = true;
+                Console.Error.WriteLine("SaveOptimizer " + what + " stopped: " + cause);
+                Discard(writer, writerPath);
+                Discard(strideWriter, stridePath);
+                writer = null;
+                strideWriter = null;
+                writerPath = null;
+                stridePath = null;
+            }
+        }
+
+        private static void Discard(BinaryWriter output, string path)
+        {
+            if (path == null)
+                return;
+            try
+            {
+                output.Dispose();
+            }
+            catch (Exception error)
+            {
+                // 残りを書き出せなくても、下の削除か無効化へ進む。
+                Console.Error.WriteLine("SaveOptimizer capture close failed: " + error);
+            }
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine("SaveOptimizer capture delete failed: " + error);
+                try
+                {
+                    // 消せないときは先頭の印を壊し、読み込み側で拒否させる。
+                    using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                        stream.Write(new byte[4], 0, 4);
+                }
+                catch (Exception overwrite)
+                {
+                    Console.Error.WriteLine("SaveOptimizer capture invalidation failed, do not use " + path + ": " + overwrite);
+                }
             }
         }
     }

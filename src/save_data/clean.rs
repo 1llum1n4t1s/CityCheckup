@@ -16,6 +16,8 @@ struct Trace {
     strides: HashMap<FrameKey, Vec<CapturedStride>>,
     aliases: HashMap<FrameKey, Vec<FrameKey>>,
     visited: HashSet<FrameKey>,
+    /// 書き換えに使った記録の件数。フレームに記録が1件も無いことを知るために数える。
+    applied: usize,
 }
 
 impl Trace {
@@ -93,6 +95,7 @@ impl Trace {
             strides: stride_map,
             aliases,
             visited: HashSet::new(),
+            applied: 0,
         })
     }
 
@@ -132,23 +135,35 @@ impl Trace {
         {
             return Err("同一フレームのストライド記録が重複しています".into());
         }
-        for refs in aliases.iter().filter_map(|key| self.refs.get(key)) {
-            for reference in refs {
-                let offset = reference.offset as usize;
-                let bytes = &mut output[offset..offset + 4];
-                if input[offset..offset + 4] != reference.id.to_le_bytes() {
-                    return Err(format!(
-                        "参照の元バイトが記録と一致しません ({key:?}, {offset})"
-                    ));
-                }
-                if strides.iter().any(|item| {
-                    reference.offset < item.offset + item.child.size
-                        && reference.offset + 4 > item.offset
-                }) {
-                    return Err("直接参照とストライド範囲が重複しています".into());
-                }
-                bytes.copy_from_slice(&remap.resolve(reference.id)?.to_le_bytes());
+        let mut references: Vec<_> = aliases
+            .iter()
+            .filter_map(|key| self.refs.get(key))
+            .flatten()
+            .collect();
+        references.sort_unstable_by_key(|reference| reference.offset);
+        // 同じ位置の記録は実在するが、ずれて重なる記録は書き換えが互いを壊す。
+        if references
+            .windows(2)
+            .any(|pair| (1..4).contains(&(pair[1].offset - pair[0].offset)))
+        {
+            return Err("参照記録の位置が部分的に重なっています".into());
+        }
+        for reference in references {
+            let offset = reference.offset as usize;
+            let bytes = &mut output[offset..offset + 4];
+            if input[offset..offset + 4] != reference.id.to_le_bytes() {
+                return Err(format!(
+                    "参照の元バイトが記録と一致しません ({key:?}, {offset})"
+                ));
             }
+            if strides.iter().any(|item| {
+                reference.offset < item.offset + item.child.size
+                    && reference.offset + 4 > item.offset
+            }) {
+                return Err("直接参照とストライド範囲が重複しています".into());
+            }
+            bytes.copy_from_slice(&remap.resolve(reference.id)?.to_le_bytes());
+            self.applied += 1;
         }
         for item in strides {
             let range = item.offset as usize..(item.offset + item.child.size) as usize;
@@ -193,6 +208,78 @@ impl Trace {
     }
 }
 
+// どの街でも保存時に必ず参照を読むシステム。記録は読み込み順に並び、これらは末尾側にあるので、
+// 末尾が欠けた記録はここで0件になる。
+const ALWAYS_REFERENCING_SYSTEMS: [&str; 6] = [
+    "Game.Simulation.CitySystem",
+    "Game.Simulation.ClimateSystem",
+    "Game.City.CityConfigurationSystem",
+    "Game.Rendering.MarkerIconSystem",
+    "Game.Simulation.ElectricityFlowSystem",
+    "Game.Simulation.WaterPipeFlowSystem",
+];
+
+/// 参照記録はセーブ側の参照を網羅している保証がないので、システムのフレームごとに欠けを確かめる。
+fn check_system_frame(
+    name: &str,
+    before: &[u8],
+    after: &[u8],
+    applied: usize,
+    remap: &EntityRemap,
+) -> Result<(), String> {
+    if applied == 0 && ALWAYS_REFERENCING_SYSTEMS.contains(&name) {
+        return Err(format!(
+            "{name} の参照記録がありません。記録が途中で切れています"
+        ));
+    }
+    // 記録の末尾はチャープ辞書なので、上の確認では途中の欠けが残る。全参照を読み直して照合する。
+    if name == "Game.UI.InGame.ChirpLinkSystem"
+        && !before.is_empty()
+        && remap.rewrite_chirps(before)? != after
+    {
+        return Err(format!(
+            "{name} の参照の書き換えが漏れています。記録が欠けています"
+        ));
+    }
+    Ok(())
+}
+
+/// 型定義で位置が分かる参照は、残す行の全件が正しく書き換わったことを記録に頼らず確かめる。
+fn check_references(
+    row: &Archetype,
+    types: &[Component],
+    mut before: &[u8],
+    mut after: &[u8],
+    remap: &EntityRemap,
+) -> Result<(), String> {
+    if !row.types.iter().any(|&id| types[id].reference.is_some()) {
+        return Ok(());
+    }
+    for &id in &row.types {
+        if types[id].flag == 1 {
+            continue;
+        }
+        let old = sized_bytes(&mut before)?;
+        let new = sized_bytes(&mut after)?;
+        let Some(index) = types[id].reference else {
+            continue;
+        };
+        let (name, stride) = REFERENCE_FIELDS[index];
+        if old.len() != row.count as usize * stride || new.len() != old.len() {
+            return Err(format!("{name} の参照レコードが想定サイズと一致しません"));
+        }
+        for (old, new) in old.chunks_exact(stride).zip(new.chunks_exact(stride)) {
+            let old = i32::from_le_bytes(old[..4].try_into().unwrap());
+            if new[..4] != remap.resolve(old)?.to_le_bytes() {
+                return Err(format!(
+                    "{name} の参照の書き換えが漏れています。記録が欠けています"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn put_frame(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
     let data = zstd::bulk::compress(bytes, 3).map_err(|e| e.to_string())?;
     output.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -222,6 +309,10 @@ fn strip_empty_links(
     let mut original = before;
     let mut updated = after;
     let count = row.count as usize;
+    // 件数欄が壊れていても、確保の前に止める。参照の型は1件4バイトある。
+    if count > after.len() / 4 {
+        return Err("アーキタイプの件数が参照のサイズと一致しません".into());
+    }
     let mut blocks = Vec::new();
     let mut drop = vec![Vec::new(); count];
     for &id in &row.types {
@@ -424,7 +515,7 @@ pub(super) fn put_archetype(output: &mut Vec<u8>, count: u32, types: &[usize]) {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CleanupPlan {
     pub vehicle_ids: Vec<u64>,
     pub pedestrians: u64,
@@ -539,8 +630,7 @@ fn rewrite_save_data(
     let header = find_first_frame(&mut reader)?;
     let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
     let systems = read_next_frame(&mut reader, MAX_TABLE)?;
-    validate_systems(&systems)?;
-    let system_count = uint(&mut systems.as_slice())?;
+    let system_names = validate_systems(&systems)?;
     let archetype_frame = reader.stream_position().map_err(|e| e.to_string())? as usize;
     let archetype_bytes = read_next_frame(&mut reader, MAX_TABLE)?;
     let rows = parse_archetypes(&archetype_bytes, &types)?;
@@ -565,11 +655,12 @@ fn rewrite_save_data(
         .iter()
         .zip(removed)
         .map(Some)
-        .chain(std::iter::repeat_n(None, system_count as usize));
+        .chain(std::iter::repeat_n(None, system_names.len()));
     for (index, entry) in entries.enumerate() {
         let start = reader.stream_position().map_err(|e| e.to_string())? as usize;
         let frame = read_next_frame(&mut reader, MAX_FRAME)?;
         let end = reader.stream_position().map_err(|e| e.to_string())? as usize;
+        let applied = trace.applied;
         let rewritten = trace
             .rewrite(&frame, &remap, codec, 0)
             .map_err(|e| format!("フレーム {index}: {e}"))?;
@@ -577,6 +668,8 @@ fn rewrite_save_data(
             if remove {
                 continue;
             }
+            check_references(row, &types, &frame, &rewritten, &remap)
+                .map_err(|e| format!("フレーム {index}: {e}"))?;
             let replacements = strip_empty_links(row, &types, &frame, &rewritten, codec)?;
             if !replacements.is_empty() {
                 for part in replacements {
@@ -588,6 +681,9 @@ fn rewrite_save_data(
             }
             put_archetype(&mut archetypes, row.count, &row.types);
             kept += 1;
+        } else {
+            let name = system_names[index - rows.len()];
+            check_system_frame(name, &frame, &rewritten, trace.applied - applied, &remap)?;
         }
         if frame == rewritten {
             frames.extend_from_slice(&data[start..end]);
@@ -627,25 +723,9 @@ fn rewrite_save_data(
 }
 
 pub fn preview_cleanup(input: &Path) -> Result<CleanupPlan, String> {
-    let mut zip = ZipArchive::new(File::open(input).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let name = crate::archive::find_entry_name(&zip, ".SaveGameData")
-        .ok_or("SaveGameData がありません")?;
-    let mut reader = BufReader::new(Cursor::new(extract(&mut zip, &name)?));
-    let header = find_first_frame(&mut reader)?;
-    let types = parse_types(&read_frame(&mut reader, header, MAX_TABLE)?)?;
-    validate_systems(&read_next_frame(&mut reader, MAX_TABLE)?)?;
-    let rows = parse_archetypes(&read_next_frame(&mut reader, MAX_TABLE)?, &types)?;
+    let data = read_save_data(input)?;
+    let (mut reader, types, rows) = read_layout(Cursor::new(data))?;
     Ok(plan_rows(&mut reader, &types, &rows)?.0)
-}
-
-fn extract(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>, String> {
-    let mut data = Vec::new();
-    zip.by_name(name)
-        .map_err(|e| e.to_string())?
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
-    Ok(data)
 }
 
 pub fn clean_save(
@@ -664,16 +744,32 @@ pub fn clean_save(
     })
 }
 
+const PACKAGE_SUFFIXES: [&str; 6] = [
+    "SaveGameData",
+    "SaveGameData.cid",
+    "SaveGameMetadata",
+    "SaveGameMetadata.cid",
+    "Texture",
+    "Texture.cid",
+];
+
 pub(super) fn write_save_copy(
     input: &Path,
     output: &Path,
     ids: [&str; 4],
     rewrite: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
-    if ids
+    // ID は16進数なので大文字小文字の違いは同じ値。全桁0はゲームが「ID なし」として扱う。
+    if ids.iter().any(|id| {
+        id.len() != 32
+            || id.bytes().any(|b| !b.is_ascii_hexdigit())
+            || id.bytes().all(|b| b == b'0')
+    }) || ids
         .iter()
-        .any(|id| id.len() != 32 || id.bytes().any(|b| !b.is_ascii_hexdigit()))
-        || ids.iter().copied().collect::<HashSet<_>>().len() != 4
+        .map(|id| id.to_ascii_lowercase())
+        .collect::<HashSet<_>>()
+        .len()
+        != 4
     {
         return Err("新規アセットIDが不正です".into());
     }
@@ -688,6 +784,7 @@ pub(super) fn write_save_copy(
     let save = crate::archive::find_entry_name(&zip, ".SaveGameData")
         .ok_or("SaveGameData がありません")?;
     let stem = save.strip_suffix(".SaveGameData").unwrap();
+    require_known_entries(&zip, stem)?;
     let data_id = String::from_utf8(extract(&mut zip, &format!("{stem}.SaveGameData.cid"))?)
         .map_err(|e| e.to_string())?;
     let texture_id = String::from_utf8(extract(&mut zip, &format!("{stem}.Texture.cid"))?)
@@ -707,34 +804,66 @@ pub(super) fn write_save_copy(
     let raw = extract(&mut zip, &save)?;
     let texture = extract(&mut zip, &format!("{stem}.Texture"))?;
     let cleaned = rewrite(&raw)?;
+    // 途中で失敗したら、今回作ったファイルを残さない。
+    create_file(output, |file| {
+        let mut out = ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (suffix, bytes) in [
+            ("SaveGameData", cleaned.as_slice()),
+            ("SaveGameData.cid", ids[1].as_bytes()),
+            ("SaveGameMetadata", meta.as_bytes()),
+            ("SaveGameMetadata.cid", ids[2].as_bytes()),
+            ("Texture", texture.as_slice()),
+            ("Texture.cid", ids[3].as_bytes()),
+        ] {
+            out.start_file(format!("{stem}.{suffix}"), options)
+                .map_err(|e| e.to_string())?;
+            out.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+        out.finish()
+            .map_err(|e| e.to_string())?
+            .sync_all()
+            .map_err(|e| e.to_string())?;
+        create_file(sidecar, |mut file| {
+            file.write_all(ids[0].as_bytes()).map_err(|e| e.to_string())
+        })
+    })
+}
+
+/// 書き出すのは既知の6項目だけなので、それ以外を持つセーブは内容が落ちないように中止する。
+fn require_known_entries(zip: &ZipArchive<File>, stem: &str) -> Result<(), String> {
+    let expected = PACKAGE_SUFFIXES.map(|suffix| format!("{stem}.{suffix}"));
+    // zip クレートは同じ名前の項目を1件にまとめるので、重複は別に調べる。
+    if zip.has_duplicate_names()
+        || zip.len() != expected.len()
+        || !zip
+            .file_names()
+            .all(|name| name.is_ok_and(|name| expected.iter().any(|e| *e == name)))
+    {
+        return Err("セーブの構成が対応している形式と一致しません".into());
+    }
+    Ok(())
+}
+
+/// 新しいファイルを作って書き込む。書き込みに失敗したら、作ったファイルを消す。
+/// 既にあるファイルは開けずにエラーになるので、消すことはない。
+/// `write` は受け取ったファイルを閉じてから戻ること。
+fn create_file(path: &Path, write: impl FnOnce(File) -> Result<(), String>) -> Result<(), String> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(output)
+        .open(path)
         .map_err(|e| e.to_string())?;
-    let mut out = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for (suffix, bytes) in [
-        ("SaveGameData", cleaned.as_slice()),
-        ("SaveGameData.cid", ids[1].as_bytes()),
-        ("SaveGameMetadata", meta.as_bytes()),
-        ("SaveGameMetadata.cid", ids[2].as_bytes()),
-        ("Texture", texture.as_slice()),
-        ("Texture.cid", ids[3].as_bytes()),
-    ] {
-        out.start_file(format!("{stem}.{suffix}"), options)
-            .map_err(|e| e.to_string())?;
-        out.write_all(bytes).map_err(|e| e.to_string())?;
-    }
-    out.finish()
-        .map_err(|e| e.to_string())?
-        .sync_all()
-        .map_err(|e| e.to_string())?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(sidecar)
-        .map_err(|e| e.to_string())?
-        .write_all(ids[0].as_bytes())
-        .map_err(|e| e.to_string())
+    write(file).map_err(|error| match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(e) => format!(
+            "{error}（作りかけの {} を削除できません: {e}）",
+            path.display()
+        ),
+    })
 }
+
+#[cfg(test)]
+#[path = "clean_tests.rs"]
+mod tests;
