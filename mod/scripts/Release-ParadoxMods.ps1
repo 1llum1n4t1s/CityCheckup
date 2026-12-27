@@ -78,7 +78,8 @@ $start = [array]::FindIndex($changelog, [Predicate[string]] { param($l) $l -matc
 if ($start -lt 0) { throw "CHANGELOG.md に [$version] の節がありません" }
 $end = [array]::FindIndex($changelog, $start + 1, [Predicate[string]] { param($l) $l -match '^## ' })
 if ($end -lt 0) { $end = $changelog.Length }
-$notes = ($changelog[($start + 1)..($end - 1)] | ForEach-Object { $_.TrimStart() }) -join "`n"
+# 範囲演算子は始点が終点より大きいと逆順に並ぶので、行数で取り出す（本文が無い節を見出しで埋めないため）。
+$notes = (@($changelog | Select-Object -Skip ($start + 1) -First ($end - $start - 1)) | ForEach-Object { $_.TrimStart() }) -join "`n"
 $notes = $notes.Trim()
 if (-not $notes) { throw "CHANGELOG.md の [$version] の節が空です" }
 "版 $version / ModId $(if ($modId) { $modId } else { '(初回)' }) / 命令 $Command"
@@ -112,15 +113,29 @@ New-Item -ItemType Directory -Force -Path $workDir | Out-Null
 $stagedConfig = Join-Path $workDir 'PublishConfiguration.xml'
 $text = Get-Content -Raw -LiteralPath $configPath -Encoding utf8
 $escaped = [Security.SecurityElement]::Escape($notes)
-$text = [regex]::Replace($text, '(?s)<ChangeLog>.*?</ChangeLog>', "<ChangeLog>`n$escaped`n`t</ChangeLog>")
+# 置き換え先を関数で渡す（文字列で渡すと、変更履歴の「$0」などが置換の記号として解釈されるため）。
+$changeLogXml = "<ChangeLog>`n$escaped`n`t</ChangeLog>"
+$text = [regex]::Replace($text, '(?s)<ChangeLog>.*?</ChangeLog>', [Text.RegularExpressions.MatchEvaluator] { param($m) $changeLogXml })
 [IO.File]::WriteAllText($stagedConfig, $text, (New-Object Text.UTF8Encoding $false))
 [xml](Get-Content -Raw -LiteralPath $stagedConfig) | Out-Null
 
+# 送る物と、ゲーム PC の作業フォルダーから見た置き場所。送付後に全部のハッシュを照合する。
+$images = @((Get-ChildItem -LiteralPath $properties -Filter 'Thumbnail.png').FullName) + @((Get-ChildItem -LiteralPath $properties -Filter 'Screenshot-*').FullName)
+$sent = [ordered]@{ content = @($dll, $mjs); Properties = @($stagedConfig) + $images }
+function SentHashes([string]$folder) {
+    foreach ($f in $sent[$folder]) { '{0} {1}' -f (Split-Path -Leaf $f), (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
+}
+
 # ---- 4〜7. ゲーム PC ----
 function Remote([string]$script) {
+    # 失敗したときも、相手が出した理由を伝えてから止める（既定のままだと、出力を受け取る前に終了コードだけの例外になる）。
+    $PSNativeCommandUseErrorActionPreference = $false
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
     $lines = ssh -o BatchMode=yes $local.sshHost "powershell.exe -NoProfile -EncodedCommand $enc" 2>&1
-    $lines | Where-Object { "$_" -notmatch 'quantum|store now|upgraded' } | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $output = @($lines | Where-Object { "$_" -notmatch 'quantum|store now|upgraded' } | ForEach-Object { "$_" })
+    if ($code -ne 0) { throw "ゲーム PC での実行に失敗しました（終了コード $code）:`n$($output -join "`n")" }
+    $output
 }
 function Quote([string]$s) { "'" + $s.Replace("'", "''") + "'" }
 
@@ -140,11 +155,13 @@ if ($prep -notcontains 'PREP-OK') { throw "ゲーム PC の作業フォルダー
 
 Step '送付'
 $stageScp = $stage.Replace('\', '/')
-scp -q -o BatchMode=yes $dll $mjs "$($local.sshHost):$stageScp/content/"
-scp -q -o BatchMode=yes $stagedConfig (Join-Path $properties 'Thumbnail.png') (Get-ChildItem -LiteralPath $properties -Filter 'Screenshot-*').FullName "$($local.sshHost):$stageScp/Properties/"
-$remoteHashes = Remote "Get-ChildItem -LiteralPath $(Quote "$stage\content") -File | ForEach-Object { '{0} {1}' -f `$_.Name, (Get-FileHash -LiteralPath `$_.FullName -Algorithm SHA256).Hash }"
-foreach ($pair in $hashes.GetEnumerator()) {
-    if ($remoteHashes -notcontains ('{0} {1}' -f $pair.Key, $pair.Value)) { throw "送付後のハッシュが一致しません: $($pair.Key)" }
+foreach ($folder in $sent.Keys) {
+    $files = $sent[$folder]
+    scp -q -o BatchMode=yes $files "$($local.sshHost):$stageScp/$folder/"
+    $remoteHashes = Remote "Get-ChildItem -LiteralPath $(Quote "$stage\$folder") -File | ForEach-Object { '{0} {1}' -f `$_.Name, (Get-FileHash -LiteralPath `$_.FullName -Algorithm SHA256).Hash }"
+    foreach ($line in SentHashes $folder) {
+        if ($remoteHashes -notcontains $line) { throw "送付後のハッシュが一致しません: $folder\$(($line -split ' ')[0])" }
+    }
 }
 'ハッシュ一致'
 
