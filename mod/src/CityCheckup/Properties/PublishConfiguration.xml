@@ -24,6 +24,7 @@ The panel follows your game language: Japanese when the game is set to Japanese,
 * **Low frame rate**: below about 30 fps the game cannot advance the simulation often enough to keep up.
 * Shows which kinds of requests do the most pathfinding work (job search, shopping, service dispatch, ...) and how often they find a destination. The numbers come from the statistics the game itself records.
 * Counts job seekers and open jobs per education level, and lists districts with many unemployed citizens but no jobs nearby. A **Show** button moves the camera there.
+* Gives city planning advice that reduces the load: add school places, shorten long commutes, add jobs that need less education, add housing, and close surplus crematoriums or schools.
 * Measuring runs only while this tab is open.
 
 ## Missing assets
@@ -45,7 +46,7 @@ The panel follows your game language: Japanese when the game is set to Japanese,
 
 画面左上の **街の診断** ボタンから開きます。ゲームの言語が日本語なら日本語、それ以外は英語で表示します。
 
-* **負荷分析**：設定した速度より遅い原因を「経路探しの結果待ち」「1 フレームの処理時間」「画面のフレームレート不足」に分けて表示します。経路探しの作業量が多い依頼、学歴別の求職者と空き職場、職が足りない地区も表示します。
+* **負荷分析**：設定した速度より遅い原因を「経路探しの結果待ち」「1 フレームの処理時間」「画面のフレームレート不足」に分けて表示します。経路探しの作業量が多い依頼、学歴別の求職者と空き職場、職が足りない地区も表示します。学校の席や住宅を増やす、長い通勤を短くする、多すぎる火葬場や学校を減らすなど、負荷を減らすための街づくりの助言も出します。
 * **欠落アセット**：アンインストールした mod の物を探し、見に行ったり、選んで削除したりできます。
 * **DLC・MOD 記録**：次の保存でセーブが必要とする DLC と、その原因（車両、看板などの付属物、会社のブランド、会社、路線の車両指定など）を表示します。DLC を無効にした後なら、その参照を取り除いて、セーブが DLC を必要としないようにできます。保存の前に、取り除いた後も必要かどうかを予測します。セーブに付く「MOD を使用しています」の記録も消せます（mod を有効にして読み込み直すと、また記録されます）。
 
@@ -56,9 +57,9 @@ The panel follows your game language: Japanese when the game is set to Japanese,
 	<Screenshot Value="Properties/Screenshot-MissingAssets.jpg" />
 	<Tag Value="Code Mod" />
 	<ForumLink Value="" />
-	<ModVersion Value="1.0.2" />
-	<!-- 2026-11-12 時点で動作確認したゲームのバージョン（1.6.4f1）。 -->
-	<GameVersion Value="1.6.*" />
+	<ModVersion Value="1.0.3" />
+	<!-- 2027-01-01 時点で動作確認したゲームのバージョン（1.7.0f1）。 -->
+	<GameVersion Value="1.7.*" />
 	<Dependency Id="" />
 	<RequiredDLC Value="" />
 	<ChangeLog>

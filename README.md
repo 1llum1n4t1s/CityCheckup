@@ -28,7 +28,7 @@ cd ..\..
 dotnet build mod\src\CityCheckup\CityCheckup.csproj -c Release -p:GameManaged=<Managedフォルダー>
 ```
 
-動作確認したゲームのバージョンは 1.6.4f1 です。
+動作確認したゲームのバージョンは 1.7.0f1 です。
 
 ## Windowsアプリ（セーブの整理）
 
