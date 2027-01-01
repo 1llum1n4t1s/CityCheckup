@@ -50,6 +50,8 @@ dotnet build mod/src/CityCheckup/CityCheckup.csproj -c Release -p:GameManaged=<C
 
 ## 動作確認
 
+整理ツールの画面を起動して確かめるときは、[run-citycheckup スキル](.claude/skills/run-citycheckup/SKILL.md)の `driver.ps1` を使う。架空の `.cok` を専用の Windows デスクトップで開くので、使用中の画面に出ない。
+
 `cargo test` は環境変数で実セーブを渡さないと、実セーブの中身を確かめずに成功する。実セーブのテスト、ゲーム内の確認（目印ファイル）、削除の確認、開発版の直接置きの前に [docs/agents/verification.md](docs/agents/verification.md) を読む。
 
 ## リリース（/vava）
