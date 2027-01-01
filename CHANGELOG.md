@@ -3,6 +3,19 @@
 City Checkup（Cities: Skylines II 用 mod）の変更履歴です。各版の節は Paradox Mods の変更履歴（ChangeLog）にもそのまま使われるため、
 英語と日本語の両方で書きます（`mod/scripts/Release-ParadoxMods.ps1` が `## [版]` の節を取り出して送ります）。
 
+## [Unreleased]
+
+- Load analysis now gives city planning advice to reduce load (school places, long commutes, jobs that need less education, housing, and surplus crematoriums or schools), with a "Show" button where a location applies.
+- Fixed: deleting missing assets or removing DLC content could leave behind areas or roads of a building's attached buildings and upgrades with no owner.
+- Fixed: the DLC tab did not account for things that disappear together with what you remove, so its list and "remains after removal" forecast could be wrong.
+- Fixed: a failure while cleaning up after DLC removal was not reported in the result.
+- The job search finding no longer says that everyone searching again is unable to get a job.
+- 負荷分析：負荷を減らすための街づくりの助言（学校の席、長い通勤、学歴が低くても就ける職場、住宅、多すぎる火葬場・学校）を表示するようにしました。場所がある助言は「見に行く」で確認できます。
+- 修正：欠落アセットの削除や DLC の取り除きで、建物の付属建物や拡張が持つエリア・道路が、持ち主のないまま残ることがありました。
+- 修正：DLC タブが、取り除く物と一緒に消える物を考慮せず、一覧や「取り除いても残る」の予測がずれることがありました。
+- 修正：DLC の取り除きの後始末に失敗しても、結果に表示されませんでした。
+- 職探しの所見で、探し直している人がみな職に就けないかのような言い方をやめました。
+
 ## [1.0.2] - 2026-12-27
 
 - Load analysis now starts with an overall verdict and the main cause, and also detects slowdowns caused by a low frame rate. Detailed numbers are folded away until you open them.
