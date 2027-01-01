@@ -47,7 +47,8 @@ internal static class EntityRules
                 {
                     return false;
                 }
-                // 付属建物は本体ごとでないと消せない。ただし施設の拡張（ServiceUpgrade）は単独で消せる。
+                // 付属建物は本体ごとでないと消せない。ただし Building を持つ施設の拡張（ServiceUpgrade）は単独で消せる。
+                // Building を持たない拡張（BuildingExtension）は Object として判定し、持ち主があるので消さない。
                 return !em.HasComponent<Owner>(e) || em.HasComponent<ServiceUpgrade>(e);
             case MissingKind.Object:
                 return em.HasComponent<Game.Objects.Static>(e) && !em.HasComponent<Native>(e) && !em.HasComponent<Owner>(e);

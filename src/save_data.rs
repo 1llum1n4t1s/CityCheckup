@@ -1,3 +1,4 @@
+// 子モジュールが `use super::*` で使う。
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
@@ -27,14 +28,13 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_TABLE: usize = 16 * 1024 * 1024;
 const MAX_FRAME: usize = 256 * 1024 * 1024;
-const EXAMPLE_LIMIT: usize = 8;
 const HOUSEHOLD_KIND: u8 = 1 << 4;
 
-const KINDS: [(&str, &str); 4] = [
-    ("Game.Vehicles.Vehicle", "車両"),
-    ("Game.Vehicles.ParkedCar", "駐車車両"),
-    ("Game.Creatures.Human", "歩行者の実体"),
-    ("Game.Citizens.Citizen", "市民データ"),
+const KINDS: [&str; 4] = [
+    "Game.Vehicles.Vehicle",
+    "Game.Vehicles.ParkedCar",
+    "Game.Creatures.Human",
+    "Game.Citizens.Citizen",
 ];
 
 const REFERENCE_FIELDS: [(&str, usize); 3] = [
@@ -59,17 +59,8 @@ struct Archetype {
 }
 
 #[derive(Default)]
-struct TargetStats {
-    count: u64,
-    examples: Vec<(u64, u32)>,
-}
-
-#[derive(Default)]
 struct ReferenceStats {
-    vehicles: TargetStats,
-    humans: TargetStats,
-    other: u64,
-    null: u64,
+    humans: u64,
     invalid: u64,
 }
 
@@ -79,41 +70,11 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn render(&self) -> String {
-        let mut out = String::from("SaveGameData の車両・歩行者集計\r\n\r\n");
-        for ((name, label), count) in KINDS.iter().zip(self.counts) {
-            let _ = write!(out, "{label}: {count}  ({})\r\n", short_name(name));
-        }
-        out.push_str("\r\n種類ごとに集計しています。駐車車両は車両と重複します。\r\n");
-        out.push_str("Human は乗車中・未出現の人物の実体も含みます。\r\n");
-        for ((name, _), stats) in REFERENCE_FIELDS.iter().zip(&self.references) {
-            let _ = write!(
-                out,
-                "\r\n{} の参照\r\n  車両: {}  人物の実体: {}  その他: {}  空: {}  範囲外: {}\r\n",
-                short_name(name),
-                stats.vehicles.count,
-                stats.humans.count,
-                stats.other,
-                stats.null,
-                stats.invalid
-            );
-            for (label, target) in [("車両", &stats.vehicles), ("人物の実体", &stats.humans)]
-            {
-                if !target.examples.is_empty() {
-                    let _ = write!(out, "  {label}への参照例（元ID → 先ID）\r\n");
-                    for (source, id) in &target.examples {
-                        let _ = write!(out, "    {source} → {id}\r\n");
-                    }
-                }
-            }
-        }
-        out.push_str("\r\n保存IDはこのセーブ内の番号です。集計対象は上記3種類の参照です。");
-        out
+    /// 参照の型ごと（CurrentVehicle・CurrentTransport・Owner の順）の、人物の実体を指す参照の数。
+    #[cfg(test)]
+    pub(crate) fn human_references(&self) -> [u64; 3] {
+        std::array::from_fn(|i| self.references[i].humans)
     }
-}
-
-fn short_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 pub fn analyze(reader: impl Read) -> Result<Report, String> {
@@ -311,10 +272,7 @@ fn parse_types(mut data: &[u8]) -> Result<Vec<Component>, String> {
             .ok_or("型のアセンブリ名がありません")?
             .0;
         require_end(record)?;
-        let kind = KINDS
-            .iter()
-            .position(|(n, _)| *n == name)
-            .map_or(0, |i| 1 << i)
+        let kind = KINDS.iter().position(|n| *n == name).map_or(0, |i| 1 << i)
             | if name == "Game.Citizens.Household" {
                 HOUSEHOLD_KIND
             } else {
@@ -409,9 +367,9 @@ fn read_references(
             if block.len() % stride != 0 || block.len() / stride != row.count as usize {
                 return Err(format!("{name} の参照レコードが想定サイズと一致しません"));
             }
-            for (entity, value) in block.chunks_exact(stride).enumerate() {
+            for value in block.chunks_exact(stride) {
                 let target = u32::from_le_bytes(value[..4].try_into().unwrap());
-                references[index].record(row.start + entity as u64, target, archetypes);
+                references[index].record(target, archetypes);
             }
         }
     }
@@ -419,9 +377,8 @@ fn read_references(
 }
 
 impl ReferenceStats {
-    fn record(&mut self, source: u64, target: u32, rows: &[Archetype]) {
+    fn record(&mut self, target: u32, rows: &[Archetype]) {
         if target == u32::MAX {
-            self.null += 1;
             return;
         }
         let id = u64::from(target);
@@ -435,17 +392,9 @@ impl ReferenceStats {
             self.invalid += 1;
             return;
         };
-        let stats = if row.kinds & 1 != 0 {
-            &mut self.vehicles
-        } else if row.kinds & (1 << 2) != 0 {
-            &mut self.humans
-        } else {
-            self.other += 1;
-            return;
-        };
-        stats.count += 1;
-        if stats.examples.len() < EXAMPLE_LIMIT {
-            stats.examples.push((source, target));
+        // 車両でもある実体は車両とみなす。
+        if row.kinds & 1 == 0 && row.kinds & (1 << 2) != 0 {
+            self.humans += 1;
         }
     }
 }

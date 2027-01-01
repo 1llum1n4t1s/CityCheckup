@@ -99,15 +99,21 @@ public enum DlcAction
     MoveAway,
 }
 
-/// <summary>参照 1 件の分類（カテゴリ・処置・保有 Entity の種類・参照先が欠落しているか）。</summary>
+/// <summary>参照 1 件の分類（カテゴリ・処置・保有 Entity の種類・参照先が欠落しているか・ほかの物と一緒に消えるか）。</summary>
 public readonly struct DlcClass : IEquatable<DlcClass>
 {
-    public DlcClass(DlcCategory category, DlcAction action, DlcHolderKind kind, bool targetMissing)
+    private readonly EntityId[]? m_RemovedWith;
+
+    public DlcClass(
+        DlcCategory category, DlcAction action, DlcHolderKind kind, bool targetMissing,
+        bool removedWithAll = false, IEnumerable<EntityId>? removedWith = null)
     {
         Category = category;
         Action = action;
         Kind = kind;
         TargetMissing = targetMissing;
+        RemovedWithAll = removedWithAll;
+        m_RemovedWith = removedWith?.ToArray();
     }
 
     public DlcCategory Category { get; }
@@ -118,12 +124,19 @@ public readonly struct DlcClass : IEquatable<DlcClass>
 
     public bool TargetMissing { get; }
 
+    /// <summary>欠落したコンテンツを全部取り除けば、ほかの物と一緒に消えるか。</summary>
+    public bool RemovedWithAll { get; }
+
+    /// <summary>参照先がつながるコンテンツのうち、それだけを取り除いても、ほかの物と一緒に消えるもの。</summary>
+    public IReadOnlyList<EntityId> RemovedWith => m_RemovedWith ?? Array.Empty<EntityId>();
+
     public bool Equals(DlcClass other) =>
-        Category == other.Category && Action == other.Action && Kind == other.Kind && TargetMissing == other.TargetMissing;
+        Category == other.Category && Action == other.Action && Kind == other.Kind && TargetMissing == other.TargetMissing
+        && RemovedWithAll == other.RemovedWithAll && RemovedWith.SequenceEqual(other.RemovedWith);
 
     public override bool Equals(object? obj) => obj is DlcClass other && Equals(other);
 
-    public override int GetHashCode() => ((((int)Category * 31) + (int)Action) * 31 + (int)Kind) * 2 + (TargetMissing ? 1 : 0);
+    public override int GetHashCode() => (((((int)Category * 31) + (int)Action) * 31 + (int)Kind) * 2 + (TargetMissing ? 1 : 0)) * 31 + RemovedWith.Count;
 }
 
 /// <summary>ブランドの付け替え先の候補 1 つ（企業 prefab の CompanyBrandElement の要素）。</summary>
@@ -172,7 +185,11 @@ public static class DlcRemoval
     /// ブランド: ブランドを持つ企業そのものの prefab が欠落していて、企業ごと転出させるか。転出すればブランドの参照も消えるので、
     /// 付け替え先の有無に関係なく転出として扱う。それ以外では使わない。
     /// </param>
-    public static DlcClass Classify(DlcRefPath path, DlcHolderKind kind, bool targetMissing, bool canAct, bool holderMovesAway = false)
+    /// <param name="removedWithAll">欠落したコンテンツを全部取り除けば、保有 Entity がほかの物と一緒に消えるか。</param>
+    /// <param name="removedWith">それだけを取り除いても、保有 Entity がほかの物と一緒に消えるコンテンツ。参照先が欠落していないときは、どちらも無視する。</param>
+    public static DlcClass Classify(
+        DlcRefPath path, DlcHolderKind kind, bool targetMissing, bool canAct, bool holderMovesAway = false,
+        bool removedWithAll = false, IEnumerable<EntityId>? removedWith = null)
     {
         var category = CategoryOf(path, kind);
         var action = category switch
@@ -191,7 +208,7 @@ public static class DlcRemoval
         {
             action = DlcAction.NeedsDlcDisabled;
         }
-        return new DlcClass(category, action, kind, targetMissing);
+        return new DlcClass(category, action, kind, targetMissing, targetMissing && removedWithAll, targetMissing ? removedWith : null);
     }
 
     /// <summary>この処置で参照が無くなる（mod が取り除ける）か。</summary>

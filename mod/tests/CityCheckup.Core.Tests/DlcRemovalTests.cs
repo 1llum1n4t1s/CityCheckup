@@ -294,7 +294,7 @@ public sealed class DlcRemovalTests
     public void BuildLines_ClassifiedLoadedListOnlyReferencesAreNotDropped()
     {
         var d = Sample();
-        // 有効な参照先への Policy と、PrefabRef の「その他」は (Other, ListOnly, Other, 有効) に分類される。分類なしと混同せず数える。
+        // 有効な参照先への Policy と、PrefabRef の「その他」は (Other, ListOnly, Other, 有効) に分類される。どちらも数える。
         Add(d, DlcRefPath.Policy, SfCar, DlcRemoval.Classify(DlcRefPath.Policy, DlcHolderKind.Other, false, false), 2);
         Add(d, DlcRefPath.PrefabRef, SfCar, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Other, false, false), 3);
         var text = string.Join("\n", d.BuildLines(null, "x"));
@@ -303,18 +303,6 @@ public sealed class DlcRemovalTests
         StringAssert.Contains(text, "dlc holder kinds path=Policy: other=2(missing 0)");
         CollectionAssert.AreEqual(new[] { "SanFranciscoSet" }, d.PredictedAfterRemoval().Select(c => c.Name).ToList());
         Assert.AreEqual(5, d.BuildView().Single().Blocked);
-    }
-
-    [TestMethod]
-    public void UnclassifiedRecords_CountOnlyForPathLines()
-    {
-        var d = Sample();
-        d.Record(DlcRefPath.PrefabRef, Bus);
-        Assert.AreEqual(0, d.RemovalTargets("BridgesAndPorts").Count);
-        Assert.AreEqual(0, d.PredictedAfterRemoval().Count);
-        var text = string.Join("\n", d.BuildLines(null, "x"));
-        StringAssert.Contains(text, "path=PrefabRef refs=1");
-        Assert.IsFalse(text.Contains("dlc holder kinds"));
     }
 
     [TestMethod]
@@ -352,6 +340,40 @@ public sealed class DlcRemovalTests
         Assert.AreEqual(DlcAction.ListOnly, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.SubObject, false, false).Action);
         // 組み直させてよい付属物でも、DLC が有効なら読み込み直しの案内。
         Assert.AreEqual(DlcAction.NeedsDlcDisabled, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.SubObject, false, true).Action);
+    }
+
+    [TestMethod]
+    public void RemovedWith_SeparatesSingleRemovalFromRemovingAll()
+    {
+        foreach (var kind in new[] { DlcHolderKind.Net, DlcHolderKind.Area, DlcHolderKind.Building, DlcHolderKind.SubObject, DlcHolderKind.Other })
+        {
+            // ほかのコンテンツの物と一緒にだけ消える: 全部取り除けば消えるが、このコンテンツだけでは残る。
+            var d = Sample();
+            Add(d, DlcRefPath.PrefabRef, Bus, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Vehicle, true, false), 1);
+            Add(d, DlcRefPath.PrefabRef, Pier, DlcRemoval.Classify(DlcRefPath.PrefabRef, kind, true, false, removedWithAll: true), 2);
+            Assert.AreEqual(0, d.PredictedAfterRemoval().Count, kind.ToString());
+            var ports = d.BuildView().Single();
+            Assert.AreEqual(1, ports.Removable, kind.ToString());
+            Assert.AreEqual(2, ports.Blocked, kind.ToString());
+            Assert.IsTrue(ports.RemainsAfter, kind.ToString());
+
+            // このコンテンツの物と一緒に消える: 消す物の側だけで数える。
+            d = Sample();
+            Add(d, DlcRefPath.PrefabRef, Bus, DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Vehicle, true, false), 1);
+            Add(d, DlcRefPath.PrefabRef, Pier, DlcRemoval.Classify(DlcRefPath.PrefabRef, kind, true, false, removedWithAll: true, removedWith: new[] { Ports }), 2);
+            ports = d.BuildView().Single();
+            Assert.AreEqual(1, ports.Removable, kind.ToString());
+            Assert.AreEqual(0, ports.Blocked, kind.ToString());
+            Assert.IsFalse(ports.RemainsAfter, kind.ToString());
+
+            // 一緒に消えない物が 1 つでもあれば、どちらでも残る。
+            Add(d, DlcRefPath.PrefabRef, Pier, DlcRemoval.Classify(DlcRefPath.PrefabRef, kind, true, false), 1);
+            CollectionAssert.AreEqual(new[] { "BridgesAndPorts" }, d.PredictedAfterRemoval().Select(c => c.Name).ToList(), kind.ToString());
+            Assert.IsTrue(d.BuildView().Single().RemainsAfter, kind.ToString());
+        }
+        var loaded = DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Net, false, false, removedWithAll: true, removedWith: new[] { Ports });
+        Assert.AreEqual(DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Net, false, false), loaded);
+        CollectionAssert.AreEqual(new[] { Ports }, Sample().ContentsOf(Pier).ToList());
     }
 
     [TestMethod]

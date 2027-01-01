@@ -20,6 +20,7 @@ interface Report {
   citizens?: number;
   households?: { homeless: number; movingAway: number };
   scanMs?: number | null;
+  adviceMs?: number | null;
   pathfind?: {
     perFrame: number | null;
     // workShare: 経路探しの作業量（探索した道の量）に占める割合。successRate: 行き先が見つかった割合。
@@ -36,6 +37,8 @@ interface Report {
   verdict?: { kind: "paused" | "measuring" | "slow" | "attention" | "good"; text: string };
   // main: 遅れの主な原因（多くても 1 件）。at: 「見に行く」先（地区の所見だけ）。
   findings?: { main: boolean; text: string; at: [number, number, number] | null }[];
+  // 街づくりの助言。null はまだ数えていない。title: 何をするか。text: 根拠と効果。
+  advice?: { title: string; text: string; at: [number, number, number] | null }[] | null;
 }
 
 type T = ReturnType<typeof useTexts>;
@@ -69,6 +72,31 @@ function Findings({ report, t }: { report: Report; t: T }) {
               </Button>
             )}
           </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** 負荷を減らすために何を建てるか（学校・交通・職場・住宅）。 */
+function Advice({ report, t }: { report: Report; t: T }) {
+  const items = report.advice;
+  return (
+    <div style={s.section}>
+      <div style={s.heading}>{t.adviceHeading}</div>
+      {!items && <div style={s.sub}>{t.counting}</div>}
+      {items && items.length === 0 && <div style={s.sub}>{t.adviceNone}</div>}
+      {(items ?? []).map((a, i) => (
+        <div key={i} style={{ marginTop: "8rem" }}>
+          <div style={{ ...s.row, marginTop: 0 }}>
+            <div style={{ ...s.grow, fontWeight: "bold" }}>{a.title}</div>
+            {a.at && (
+              <Button style={{ marginLeft: "8rem" }} onClick={() => a.at && jumpTo(...a.at)}>
+                {t.goSee}
+              </Button>
+            )}
+          </div>
+          <div style={{ ...s.sub, marginTop: "2rem" }}>{a.text}</div>
         </div>
       ))}
     </div>
@@ -212,6 +240,7 @@ function Details({ report, t }: { report: Report; t: T }) {
       <Row label={t.requestsPerFrame} value={t.count(p?.perFrame ?? null, 1)} />
       <Row label={t.fps} value={`${fmt(w?.fps, 0)} fps`} />
       <Row label={t.scanTime} value={`${fmt(report.scanMs, 0)} ms`} />
+      <Row label={t.adviceScanTime} value={`${fmt(report.adviceMs, 0)} ms`} />
       {sources.length > 0 && (
         <div style={{ marginTop: "8rem" }}>
           <Cells style={s.sub} cells={[t.sourceColumn, t.perFrameColumn, t.successColumn]} />
@@ -242,6 +271,7 @@ export function LoadTab(props: { scroll: ScrollMemory; folds: Record<string, boo
   return (
     <TabFrame scroll={props.scroll}>
       <Findings report={report} t={t} />
+      <Advice report={report} t={t} />
       <Speed report={report} t={t} />
       <Fold title={t.pathfindHeading} summary={pathfindSummary(report, t)} {...fold("pathfind")}>
         <Pathfind report={report} t={t} />

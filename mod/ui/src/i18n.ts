@@ -18,6 +18,8 @@ const ja = {
   foldClose: "閉じる",
   // 負荷分析
   mainCause: "主な原因",
+  adviceHeading: "負荷を減らす街づくり",
+  adviceNone: "いま勧める対策はありません。",
   speedHeading: "シミュレーションの速度",
   selectedSpeed: "設定した速度",
   actualSpeedNow: "実際の速度（いま）",
@@ -76,6 +78,7 @@ const ja = {
   perFrameColumn: "件 / フレーム",
   successColumn: "行き先あり",
   scanTime: "この診断の集計時間（10 秒ごと）",
+  adviceScanTime: "街づくりの助言の集計時間（1 分ごと）",
   // 欠落アセット・DLC で共通
   scan: "探す",
   rescan: "探し直す",
@@ -211,6 +214,8 @@ const en: Texts = {
   foldOpen: "Open",
   foldClose: "Close",
   mainCause: "Main cause",
+  adviceHeading: "City planning to reduce load",
+  adviceNone: "Nothing to recommend right now.",
   speedHeading: "Simulation speed",
   selectedSpeed: "Selected speed",
   actualSpeedNow: "Actual speed (now)",
@@ -268,6 +273,7 @@ const en: Texts = {
   perFrameColumn: "Per frame",
   successColumn: "Found a destination",
   scanTime: "Time this checkup takes (every 10 s)",
+  adviceScanTime: "Time to prepare city planning advice (every minute)",
   scan: "Find",
   rescan: "Find again",
   scanning: "Searching…",

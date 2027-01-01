@@ -59,6 +59,22 @@ impl StrideCodec {
     }
 }
 
+/// テスト用の恒等変換。ゲームの DLL が無くても書き出しの経路を確かめられるようにする。
+#[cfg(test)]
+impl StrideCodec {
+    pub fn identity() -> Self {
+        unsafe extern "C" fn copy(input: *mut u8, output: *mut u8, len: i64, _stride: i32) {
+            unsafe { std::ptr::copy_nonoverlapping(input, output, len as usize) }
+        }
+        // ハンドル 0 の FreeLibrary は何も解放せずに失敗するだけ。
+        Self {
+            handle: 0,
+            decode: copy,
+            encode: copy,
+        }
+    }
+}
+
 impl Drop for StrideCodec {
     fn drop(&mut self) {
         unsafe { FreeLibrary(self.handle) };

@@ -1,10 +1,5 @@
 use std::ops::Range;
 
-#[cfg(test)]
-mod layouts;
-#[cfg(test)]
-pub use layouts::{ReferenceBufferElement, ReferenceLayout};
-
 const NULL_ENTITY: i32 = -1;
 
 /// アーキタイプ順の旧IDを、削除後の連続したIDに対応付ける。
@@ -98,8 +93,8 @@ impl EntityRemap {
 
     fn rewrite_cached_name(&self, rest: &mut &mut [u8]) -> Result<(), String> {
         self.rewrite_id(take(rest, 4)?, false)?;
-        take(rest, 4)?; // NameType
-        skip_string(rest)?; // NameID
+        take(rest, 4)?;
+        skip_string(rest)?;
         let args = read_count(take(rest, 4)?)?;
         for _ in 0..args {
             skip_string(rest)?;
@@ -158,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remaps_only_entity_fields_in_component_and_system_blocks() {
+    fn removed_ids_become_null_and_the_rest_are_compacted() {
         let remap =
             EntityRemap::from_archetypes([(2, false), (2, true), (0, true), (2, false)]).unwrap();
         assert_eq!(remap.remaining(), 4);
@@ -167,44 +162,15 @@ mod tests {
         assert_eq!(remap.resolve(4), Ok(2));
         assert_eq!(remap.resolve(-1), Ok(-1));
         assert!(remap.resolve(6).is_err());
-        let bytes = |values: &[i32]| {
-            values
+        // 長さ、件数1、キー、送り主（参照・種類・名前・引数なし）、リンクなし。
+        let chirps = |key: i32| {
+            [28, 1, key, 4, 0, 0, 0, 0]
                 .iter()
-                .flat_map(|value| value.to_le_bytes())
+                .flat_map(|value: &i32| value.to_le_bytes())
                 .collect::<Vec<_>>()
         };
-        let source = bytes(&[3, 3, 5, 5]);
-        assert_eq!(
-            remap
-                .rewrite(&source, ReferenceLayout::CurrentVehicle { entities: 2 })
-                .unwrap(),
-            bytes(&[-1, 3, 3, 5])
-        );
-        assert_eq!(
-            remap
-                .rewrite(&bytes(&[20, 2, 2, 2, 5, 5]), ReferenceLayout::TriggerSystem)
-                .unwrap(),
-            bytes(&[20, 2, -1, 2, 3, 5])
-        );
-        assert!(
-            remap
-                .rewrite(&source, ReferenceLayout::CurrentVehicle { entities: 1 })
-                .is_err()
-        );
-        assert!(
-            remap
-                .rewrite(&bytes(&[4, 6]), ReferenceLayout::CitySystem)
-                .is_err()
-        );
-        // 旧統計システムでは固定の3参照と配列だけがID。後続の統計値は同じ数値でも維持する。
-        assert_eq!(
-            remap
-                .rewrite(
-                    &bytes(&[44, 1, 2, 5, 1, 2, 5, 2, 3, 4, 4, 5]),
-                    ReferenceLayout::LegacyCityStatisticsEntities,
-                )
-                .unwrap(),
-            bytes(&[44, 1, -1, 3, 1, 2, 5, 2, -1, 2, 4, 5])
-        );
+        assert!(remap.rewrite_chirps(&chirps(4)).is_ok());
+        // 削除対象がキーの項目は、参照を空にするだけでは読み込めないので中止する。
+        assert!(remap.rewrite_chirps(&chirps(2)).is_err());
     }
 }

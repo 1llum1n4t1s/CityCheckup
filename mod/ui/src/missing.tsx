@@ -10,7 +10,6 @@ const missing$ = api.bindValue<string>(GROUP, "missing", "{}");
 
 interface MissingGroup {
   key: string;
-  type: string;
   name: string;
   // ゲーム内の表示名。引けなければ null。
   label: string | null;

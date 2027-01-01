@@ -13,7 +13,7 @@ Cities: Skylines II の街が重い原因を見える化し、アンインスト
 
 ### データフロー
 
-1. 負荷分析: パネルを開く → `PanelUISystem` が `LoadProbeSystem` の収集を有効にし、実時間 1 秒ごとに速度を更新、10 秒ごとに `CityScanner` の走査を、一時停止していない時間で 10 秒測るごとに `LoadProbeSystem` の区間の締め（経路探しの作業量・速度の内訳）を実行 → Core の `LoadReport` が総合判定（一時停止中・計測中・遅い・注意・良好）と所見の JSON にする → UI が `JSON.parse` して表示。
+1. 負荷分析: パネルを開く → `PanelUISystem` が `LoadProbeSystem` の収集を有効にし、実時間 1 秒ごとに速度を更新、10 秒ごとに `CityScanner` の走査を、一時停止していない時間で 10 秒測るごとに `LoadProbeSystem` の区間の締め（経路探しの作業量・速度の内訳）を実行 → Core の `LoadReport` が総合判定（一時停止中・計測中・遅い・注意・良好）と所見の JSON にする（`NeedsScanner` が 1 分ごとに数える通勤・学校・住宅・火葬場からは、`CityAdvice` が街づくりの助言を作って同じ JSON に入れる） → UI が `JSON.parse` して表示。
 2. 欠落アセット: 「探す」→ 数フレーム待ってから（「探しています」を先に描かせるため。DLC も同じ）、PrefabData が無効化されたプレハブ（読み込み時に見つからなかったもの）を集め、`PrefabRef` で参照する物を数える → 元の名前は `PrefabSystem` の旧 ID から引く → UI が名前ごとに一覧表示 → 選択し、確認してから削除すると `EndFrameBarrier` で `Deleted` を付ける。
 3. DLC: 「探す」→ 保存時と同じ照会で DLC への参照を数えて一覧にする → 2 段階の確認の後、その時点で照会し直して取り除き、探し直す。処置の順と理由は [docs/design/dlc-removal.md](docs/design/dlc-removal.md)。
 

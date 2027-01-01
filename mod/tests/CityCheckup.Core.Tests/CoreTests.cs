@@ -82,6 +82,8 @@ public sealed class LoadReportTests
         Assert.IsTrue(texts[1].Contains("30.0 ms") && texts[1].Contains("16.7 ms"), texts[1]);
         // 件数では買い物が多いが、作業量では職探しが 75%、成功は 20%。
         Assert.IsTrue(texts[2].Contains("75%") && texts[2].Contains("職探し") && texts[2].Contains("20%"), texts[2]);
+        // 成功率が高いときにも同じ文を使うので、少ないと決めつける言い方はしない。
+        Assert.IsFalse(texts[2].Contains("だけ"), texts[2]);
         Assert.IsTrue(texts[3].Contains("2,000"));
         Assert.IsTrue(texts[4].Contains("全部合わせても"));
         // 「見に行く」は地区の所見にだけ付き、一覧の 1 番目の地区を指す。

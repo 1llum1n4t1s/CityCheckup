@@ -11,6 +11,8 @@ public sealed class DlcDiagnosticsTests
     private static readonly EntityId ModPart = new(12, 1);
     private static readonly EntityId Free = new(13, 1);
 
+    private static readonly DlcClass AnyClass = DlcRemoval.Classify(DlcRefPath.PrefabRef, DlcHolderKind.Other, false, false);
+
     private static DlcDiagnostics Sample() => new(
         new[]
         {
@@ -33,17 +35,16 @@ public sealed class DlcDiagnosticsTests
         Assert.IsTrue(d.IsRelevant(Sf));
         Assert.IsTrue(d.IsRelevant(SfHouse));
         Assert.IsFalse(d.IsRelevant(Free));
-        Assert.IsFalse(d.Record(DlcRefPath.PrefabRef, Free));
-        for (var i = 0; i < DlcDiagnostics.SamplesPerTarget; i++)
+        Assert.IsFalse(d.Record(DlcRefPath.PrefabRef, Free, AnyClass));
+        for (var i = 0; i <= DlcDiagnostics.SamplesPerTarget; i++)
         {
-            Assert.IsTrue(d.Record(DlcRefPath.PrefabRef, SfHouse));
+            Assert.IsTrue(d.Record(DlcRefPath.PrefabRef, SfHouse, AnyClass));
             // 先頭の見本は、保有 Entity・prefab 名・位置が行に出ることも確かめる。
             var sample = i == 0
                 ? new DlcReferenceSample(new EntityId(500, 7), "Lot", true, 1.5f, 2f, -3f)
                 : new DlcReferenceSample(new EntityId(100 + i, 1), "SF House", false, 0, 0, 0);
             d.AddSample(DlcRefPath.PrefabRef, SfHouse, sample);
         }
-        Assert.IsFalse(d.Record(DlcRefPath.PrefabRef, SfHouse));
         var text = string.Join("\n", d.BuildLines(null, "x"));
         Assert.AreEqual(DlcDiagnostics.SamplesPerGroup, text.Split('\n').Count(l => l.Contains("sample ")));
         StringAssert.Contains(text, "via=ContentPrerequisite path=PrefabRef refs=4 targetPrefabs=1");
@@ -55,8 +56,8 @@ public sealed class DlcDiagnosticsTests
     {
         var d = Sample();
         // コンテンツそのものへの直接参照と、ModPrerequisite 経由の到達。参照されない Plain は含めず、名前順に並ぶ。
-        d.Record(DlcRefPath.VehicleModelPrimary, Ports);
-        d.Record(DlcRefPath.Policy, ModPart);
+        d.Record(DlcRefPath.VehicleModelPrimary, Ports, AnyClass);
+        d.Record(DlcRefPath.Policy, ModPart, AnyClass);
         var names = d.PredictedContents().Select(c => c.Name).ToList();
         CollectionAssert.AreEqual(new[] { "BridgesAndPorts", "SanFranciscoSet" }, names);
     }
@@ -69,7 +70,7 @@ public sealed class DlcDiagnosticsTests
         var d = new DlcDiagnostics(
             Array.Empty<DlcContent>(),
             new[] { new DlcPrerequisite(holder, "Holder", ghost, "Ghost", DlcReach.ContentPrerequisite, holderEnabled: true) });
-        d.Record(DlcRefPath.PrefabRef, holder);
+        d.Record(DlcRefPath.PrefabRef, holder, AnyClass);
         Assert.AreEqual(0, d.PredictedContents().Count);
         StringAssert.Contains(string.Join("\n", d.BuildLines(null, "x")), "(no ContentData)");
     }
@@ -78,7 +79,7 @@ public sealed class DlcDiagnosticsTests
     public void BuildLines_CountsHoldersRegardlessOfEnabledStateAndShowsMetadata()
     {
         var d = Sample();
-        d.Record(DlcRefPath.PrefabRef, Sf);
+        d.Record(DlcRefPath.PrefabRef, Sf, AnyClass);
         var text = string.Join("\n", d.BuildLines(new[] { "SanFranciscoSet" }, null));
         StringAssert.Contains(text, "'BridgesAndPorts' entity=2:1 dlcId=5(BridgesAndPorts) flags=RequireDlc missing=yes prerequisiteHolders=1 (content=1 mod=0; prefabData enabled=0 disabled=1)");
         StringAssert.Contains(text, "'SanFranciscoSet' entity=1:1 dlcId=1(SanFranciscoSet) flags=RequireDlc missing=no prerequisiteHolders=2 (content=1 mod=1; prefabData enabled=2 disabled=0)");

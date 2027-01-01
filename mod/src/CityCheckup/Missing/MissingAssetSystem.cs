@@ -289,7 +289,7 @@ public sealed partial class MissingAssetSystem : UISystemBase
         var targets = m_Result.DeletableIn(keys.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries));
         var em = EntityManager;
         var buffer = m_EndFrameBarrier.CreateCommandBuffer();
-        var count = 0;
+        var bodies = new HashSet<Entity>();
         foreach (var t in targets)
         {
             var entity = new Entity { Index = t.EntityIndex, Version = t.EntityVersion };
@@ -303,14 +303,19 @@ public sealed partial class MissingAssetSystem : UISystemBase
             {
                 continue;
             }
-            buffer.AddComponent<Deleted>(entity);
-            count++;
+            bodies.Add(entity);
         }
-        m_LastDeleted = count;
+        var attached = new RemovalCascade(em, bodies.Select(e => new RemovalRoot(e, deletesDescendants: false))).Attached;
+        attached.ExceptWith(bodies);
+        foreach (var entity in bodies.Concat(attached))
+        {
+            buffer.AddComponent<Deleted>(entity);
+        }
+        m_LastDeleted = bodies.Count;
         m_State = "deleting";
         m_Binding.Update(Json());
         m_RescanCountdown = RescanDelayFrames;
-        Debug.Log($"{Mod.LogPrefix} missing delete: {count} entities");
+        Debug.Log($"{Mod.LogPrefix} missing delete: {bodies.Count} entities, {attached.Count} attached buildings");
     }
 
     private static string TypeOf(string id)

@@ -675,27 +675,31 @@ pub fn run(initial: Option<PathBuf>) {
                 ptr::null_mut(),
             )
         };
+        // 読み上げは窓を作った順に進むので、見た目の順に作る。
+        let text = |text: &str| child("STATIC", text, 0, 0);
+        let title = text("セーブデータ整理");
+        let open_button = child("BUTTON", "セーブを開く…", 0x10000, BUTTON_ID);
+        let source = child(
+            "STATIC",
+            "セーブが選ばれていません",
+            0x4000 | SS_NOPREFIX,
+            0,
+        );
+        let item = |name: &str| (text(name), text("—"));
+        let removed_title = text("消すもの");
+        let [cars, pedestrians] = ["車（台）", "歩行者（人）"].map(item);
+        let kept_title = text("残すもの");
+        let [citizens, households, parked] = ["市民（人）", "世帯", "駐車中の車（台）"].map(item);
+        let items = [cars, pedestrians, citizens, households, parked];
         let app = Box::new(App {
             hwnd,
-            title: child("STATIC", "セーブデータ整理", 0, 0),
-            open_button: child("BUTTON", "セーブを開く…", 0x10000, BUTTON_ID),
-            source: child(
-                "STATIC",
-                "セーブが選ばれていません",
-                0x4000 | SS_NOPREFIX,
-                0,
-            ),
-            group_titles: ["消すもの", "残すもの"].map(|text| child("STATIC", text, 0, 0)),
-            metrics: ["—"; 5].map(|text| child("STATIC", text, 0, 0)),
-            metrics_labels: [
-                "車（台）",
-                "歩行者（人）",
-                "市民（人）",
-                "世帯",
-                "駐車中の車（台）",
-            ]
-            .map(|text| child("STATIC", text, 0, 0)),
-            setup_title: child("STATIC", "保存の準備", 0, 0),
+            title,
+            open_button,
+            source,
+            group_titles: [removed_title, kept_title],
+            metrics: items.map(|(_, value)| value),
+            metrics_labels: items.map(|(name, _)| name),
+            setup_title: text("保存の準備"),
             trace_button: child("BUTTON", "", 0x10000, TRACE_ID),
             game_button: child("BUTTON", "", 0x10000, GAME_ID),
             save_button: child("BUTTON", "別名で保存…", 0x10001, CLEANUP_ID),

@@ -85,6 +85,26 @@ public sealed class JobMarket
     }
 
     /// <summary>
+    /// 市内の失業者が就けるだけ就いても埋まらない空き職場の数（学歴の段階ごと）。
+    /// </summary>
+    /// <remarks>学歴の低い人から順に、就けるいちばん高い段階の空きへ割り当てると、就ける人数が最大になる。</remarks>
+    public long[] UnfilledVacancies()
+    {
+        var left = (long[])Vacancies.Clone();
+        for (var level = 0; level < Levels; level++)
+        {
+            var seekers = Unemployed[level];
+            for (var job = level; job >= 0 && seekers > 0; job--)
+            {
+                var taken = Math.Min(seekers, left[job]);
+                left[job] -= taken;
+                seekers -= taken;
+            }
+        }
+        return left;
+    }
+
+    /// <summary>
     /// 失業者が多いのに近くに空き職場が無い地区を、困っている度合いの大きい順に返す。
     /// </summary>
     /// <param name="limit">返す最大件数。</param>

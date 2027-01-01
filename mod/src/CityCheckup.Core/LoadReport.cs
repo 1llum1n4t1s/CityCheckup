@@ -57,6 +57,12 @@ public sealed class LoadReport
     /// <summary>職と失業者の集計。まだ数えていなければ null。</summary>
     public JobMarket? Jobs { get; set; }
 
+    /// <summary>街づくりの助言の元になる集計。まだ数えていなければ null。</summary>
+    public CityNeeds? Needs { get; set; }
+
+    /// <summary>助言の集計にかかった時間。</summary>
+    public double NeedsScanMilliseconds { get; set; }
+
     /// <summary>直近の集計（職・世帯）にかかった時間。mod 自身の負荷を隠さず見せるため。</summary>
     public double ScanMilliseconds { get; set; }
 
@@ -110,6 +116,14 @@ public sealed class LoadReport
     public IReadOnlyList<Finding> Findings()
     {
         var list = new List<Finding>();
+        AddSpeedFindings(list);
+        AddPathfindFinding(list);
+        AddJobFindings(list);
+        return list;
+    }
+
+    private void AddSpeedFindings(List<Finding> list)
+    {
         if (SelectedSpeed > 0 && IsSlow && MeasuredSpeed is { } s)
         {
             // 遅れの原因を、ゲームが速度を落とす仕組みごとに分けて伝える。先に当てはまった方を主因にする。
@@ -137,6 +151,10 @@ public sealed class LoadReport
                     s.FramesPerSecond), isMainCause: s.FramesPerSecond < MinFramesPerSecond * SlowSpeedRatio));
             }
         }
+    }
+
+    private void AddPathfindFinding(List<Finding> list)
+    {
         if (Pathfind is { } p && p.Total.Work > 0)
         {
             // 件数ではなく、ゲームが記録している探索の作業量で、いちばん重い依頼元を示す。
@@ -146,7 +164,7 @@ public sealed class LoadReport
             {
                 var success = p.SuccessRate(top);
                 var detail = top == PathfindSource.JobSearch
-                    ? string.Format(CultureInfo.InvariantCulture, L("行き先が見つかったのは {0:0}% だけで、職に就けない人が繰り返し探しています。", "Only {0:0}% find a destination, so people who cannot get a job keep searching again."), success * 100)
+                    ? string.Format(CultureInfo.InvariantCulture, L("行き先が見つかったのは {0:0}% で、見つからなかった人は繰り返し探します。", "{0:0}% find a destination, and the rest keep searching again."), success * 100)
                     : string.Format(CultureInfo.InvariantCulture, L("行き先が見つかったのは {0:0}% です。", "{0:0}% find a destination."), success * 100);
                 list.Add(new Finding(string.Format(
                     CultureInfo.InvariantCulture,
@@ -154,6 +172,10 @@ public sealed class LoadReport
                     share * 100, SourceLabel(top, Language), detail)));
             }
         }
+    }
+
+    private void AddJobFindings(List<Finding> list)
+    {
         if (Jobs is { } jobs)
         {
             if (jobs.TotalUnemployed > jobs.TotalVacancies)
@@ -176,13 +198,29 @@ public sealed class LoadReport
                     far.Unemployed, distance), district: far));
             }
         }
-        return list;
     }
 
     public string ToJson(bool collecting)
     {
         var json = new JsonText().BeginObject();
         json.Key("collecting").Value(collecting);
+        WriteSpeed(json);
+        json.Key("citizens").Value(Citizens);
+        json.Key("households").BeginObject()
+            .Key("homeless").Value(HomelessHouseholds)
+            .Key("movingAway").Value(MovingAwayHouseholds)
+            .EndObject();
+        json.Key("scanMs").Value(ScanMilliseconds);
+        json.Key("adviceMs").Value(Needs is null ? double.NaN : NeedsScanMilliseconds);
+        WritePathfind(json);
+        WriteJobs(json);
+        WriteFindings(json);
+        WriteAdvice(json);
+        return json.EndObject().ToString();
+    }
+
+    private void WriteSpeed(JsonText json)
+    {
         json.Key("speed").BeginObject()
             .Key("selected").Value(SelectedSpeed)
             .Key("actual").Value(ActualSpeed);
@@ -203,13 +241,10 @@ public sealed class LoadReport
             json.Value((string?)null);
         }
         json.EndObject();
-        json.Key("citizens").Value(Citizens);
-        json.Key("households").BeginObject()
-            .Key("homeless").Value(HomelessHouseholds)
-            .Key("movingAway").Value(MovingAwayHouseholds)
-            .EndObject();
-        json.Key("scanMs").Value(ScanMilliseconds);
+    }
 
+    private void WritePathfind(JsonText json)
+    {
         json.Key("pathfind");
         if (Pathfind is { } p)
         {
@@ -233,7 +268,10 @@ public sealed class LoadReport
         {
             json.Value((string?)null);
         }
+    }
 
+    private void WriteJobs(JsonText json)
+    {
         json.Key("jobs");
         if (Jobs is { } jobs)
         {
@@ -260,7 +298,10 @@ public sealed class LoadReport
         {
             json.Value((string?)null);
         }
+    }
 
+    private void WriteFindings(JsonText json)
+    {
         var findings = Findings();
         var verdict = VerdictFor(findings);
         json.Key("verdict").BeginObject()
@@ -273,19 +314,46 @@ public sealed class LoadReport
             json.BeginObject()
                 .Key("main").Value(f.IsMainCause)
                 .Key("text").Value(f.Text);
-            json.Key("at");
-            if (f.District is { } d)
-            {
-                json.BeginArray().Value(d.X).Value(d.Y).Value(d.Z).EndArray();
-            }
-            else
-            {
-                json.Value((string?)null);
-            }
+            WriteAt(json, f.District is { } d ? (d.X, d.Y, d.Z) : null);
             json.EndObject();
         }
         json.EndArray();
-        return json.EndObject().ToString();
+    }
+
+    private void WriteAdvice(JsonText json)
+    {
+        json.Key("advice");
+        if (Needs is { } needs)
+        {
+            json.BeginArray();
+            foreach (var a in CityAdvice.Build(needs, Jobs, HomelessHouseholds, Language))
+            {
+                json.BeginObject()
+                    .Key("title").Value(a.Title)
+                    .Key("text").Value(a.Text);
+                WriteAt(json, a.At is { } place ? (place.X, place.Y, place.Z) : null);
+                json.EndObject();
+            }
+            json.EndArray();
+        }
+        else
+        {
+            json.Value((string?)null);
+        }
+    }
+
+    /// <summary>「見に行く」先。無ければ null。</summary>
+    private static void WriteAt(JsonText json, (float X, float Y, float Z)? at)
+    {
+        json.Key("at");
+        if (at is { } p)
+        {
+            json.BeginArray().Value(p.X).Value(p.Y).Value(p.Z).EndArray();
+        }
+        else
+        {
+            json.Value((string?)null);
+        }
     }
 
     private static string KindKey(VerdictKind kind) => kind switch

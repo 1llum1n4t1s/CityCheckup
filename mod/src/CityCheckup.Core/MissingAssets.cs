@@ -53,19 +53,15 @@ public sealed class MissingGroup
 {
     private readonly List<MissingInstance> m_Instances = new();
 
-    public MissingGroup(string key, string prefabType, string prefabName, MissingKind kind)
+    public MissingGroup(string key, string prefabName, MissingKind kind)
     {
         Key = key;
-        PrefabType = prefabType;
         PrefabName = prefabName;
         Kind = kind;
     }
 
     /// <summary>UI との受け渡しに使う識別子（元の型名と名前から作る）。</summary>
     public string Key { get; }
-
-    /// <summary>元のプレハブの型名（例: StaticObjectPrefab）。</summary>
-    public string PrefabType { get; }
 
     /// <summary>元のプレハブの名前。mod のアセット名がそのまま残っている。</summary>
     public string PrefabName { get; }
@@ -104,7 +100,7 @@ public sealed class MissingAssets
         var key = MakeKey(prefabType, prefabName);
         if (!m_Groups.TryGetValue(key, out var group))
         {
-            group = new MissingGroup(key, prefabType, prefabName, kind);
+            group = new MissingGroup(key, prefabName, kind);
             m_Groups[key] = group;
         }
         group.Add(instance);
@@ -156,7 +152,6 @@ public sealed class MissingAssets
         {
             json.BeginObject()
                 .Key("key").Value(g.Key)
-                .Key("type").Value(g.PrefabType)
                 .Key("name").Value(g.PrefabName)
                 .Key("label").Value(displayName?.Invoke(g.PrefabName))
                 .Key("kind").Value(KindKey(g.Kind))

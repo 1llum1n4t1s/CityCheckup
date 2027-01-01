@@ -525,7 +525,7 @@ pub struct CleanupPlan {
     vehicles: u64,
 }
 
-fn plan_rows(
+pub(super) fn plan_rows(
     reader: &mut (impl Read + Seek),
     types: &[Component],
     rows: &[Archetype],
@@ -715,7 +715,7 @@ fn rewrite_save_data(
     if report
         .references
         .iter()
-        .any(|stats| stats.invalid != 0 || stats.humans.count != 0)
+        .any(|stats| stats.invalid != 0 || stats.humans != 0)
     {
         return Err("出力の参照集計で範囲外または人物の実体への参照を検出しました".into());
     }
@@ -759,6 +759,13 @@ pub(super) fn write_save_copy(
     ids: [&str; 4],
     rewrite: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    // 拡張子が違うとゲームがセーブとして扱わない。名前は黙って変えずに中止する。
+    if !output
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cok"))
+    {
+        return Err("出力先の拡張子は .cok にしてください".into());
+    }
     // ID は16進数なので大文字小文字の違いは同じ値。全桁0はゲームが「ID なし」として扱う。
     if ids.iter().any(|id| {
         id.len() != 32
@@ -800,6 +807,15 @@ pub(super) fn write_save_copy(
     {
         return Err("セーブのメタデータとCIDが一致しません".into());
     }
+    // 新規 ID が既存の ID と同じだと、下の置換が連鎖して metadata の参照が壊れる。
+    let metadata_id = extract(&mut zip, &format!("{stem}.SaveGameMetadata.cid"))?;
+    if ids.iter().any(|new| {
+        [data_id.as_bytes(), texture_id.as_bytes(), &metadata_id]
+            .iter()
+            .any(|old| old.eq_ignore_ascii_case(new.as_bytes()))
+    }) {
+        return Err("新規アセットIDが元のセーブのIDと重複しています".into());
+    }
     let meta = meta.replace(&data_id, ids[1]).replace(&texture_id, ids[3]);
     let raw = extract(&mut zip, &save)?;
     let texture = extract(&mut zip, &format!("{stem}.Texture"))?;
@@ -826,7 +842,9 @@ pub(super) fn write_save_copy(
             .sync_all()
             .map_err(|e| e.to_string())?;
         create_file(sidecar, |mut file| {
-            file.write_all(ids[0].as_bytes()).map_err(|e| e.to_string())
+            file.write_all(ids[0].as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| e.to_string())
         })
     })
 }

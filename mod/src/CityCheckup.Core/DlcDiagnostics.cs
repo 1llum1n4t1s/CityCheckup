@@ -282,16 +282,6 @@ public sealed class DlcDiagnostics
     public bool IsRelevant(EntityId target) => m_Targets.ContainsKey(target);
 
     /// <summary>
-    /// prefab への参照を 1 件数える（分類なし）。関係しない prefab は無視する。
-    /// </summary>
-    /// <returns>診断の見本がまだ足りないとき true。その場合は <see cref="AddSample(DlcRefPath, EntityId, DlcReferenceSample)"/> で見本を渡す。</returns>
-    public bool Record(DlcRefPath path, EntityId target)
-    {
-        var (diag, _) = RecordCore(path, target, default, classified: false);
-        return diag;
-    }
-
-    /// <summary>
     /// prefab への参照を分類つきで 1 件数える。関係しない prefab は無視する。
     /// </summary>
     /// <returns>
@@ -300,8 +290,28 @@ public sealed class DlcDiagnostics
     /// </returns>
     public bool Record(DlcRefPath path, EntityId target, DlcClass cls)
     {
-        var (diag, jump) = RecordCore(path, target, cls, classified: true);
-        return diag || jump;
+        if (!m_Targets.ContainsKey(target))
+        {
+            return false;
+        }
+        var key = (path, target);
+        if (!m_Tallies.TryGetValue(key, out var tally))
+        {
+            tally = new Tally();
+            m_Tallies[key] = tally;
+        }
+        tally.Count++;
+
+        if (!m_Classes.TryGetValue((target, cls), out var byClass))
+        {
+            byClass = new Tally();
+            m_Classes[(target, cls)] = byClass;
+        }
+        byClass.Count++;
+
+        var kindKey = (path, cls.Kind, cls.TargetMissing);
+        m_KindTallies[kindKey] = m_KindTallies.TryGetValue(kindKey, out var n) ? n + 1 : 1;
+        return tally.Samples.Count < SamplesPerTarget || byClass.Samples.Count < JumpsPerCategory;
     }
 
     public void AddSample(DlcRefPath path, EntityId target, DlcReferenceSample sample)
@@ -321,37 +331,6 @@ public sealed class DlcDiagnostics
         {
             tally.Samples.Add(jump);
         }
-    }
-
-    /// <param name="classified">分類つきの記録か。分類なしの記録は経路ごとの件数（診断ログ）にだけ数え、カテゴリ・内訳・取り除きには使わない。</param>
-    private (bool Diag, bool Jump) RecordCore(DlcRefPath path, EntityId target, DlcClass cls, bool classified)
-    {
-        if (!m_Targets.ContainsKey(target))
-        {
-            return (false, false);
-        }
-        var key = (path, target);
-        if (!m_Tallies.TryGetValue(key, out var tally))
-        {
-            tally = new Tally();
-            m_Tallies[key] = tally;
-        }
-        tally.Count++;
-        if (!classified)
-        {
-            return (tally.Samples.Count < SamplesPerTarget, false);
-        }
-
-        if (!m_Classes.TryGetValue((target, cls), out var byClass))
-        {
-            byClass = new Tally();
-            m_Classes[(target, cls)] = byClass;
-        }
-        byClass.Count++;
-
-        var kindKey = (path, cls.Kind, cls.TargetMissing);
-        m_KindTallies[kindKey] = m_KindTallies.TryGetValue(kindKey, out var n) ? n + 1 : 1;
-        return (tally.Samples.Count < SamplesPerTarget, byClass.Samples.Count < JumpsPerCategory);
     }
 
     /// <summary>この prefab が ContentPrerequisiteData / ModPrerequisiteData で指すコンテンツ（ブランドの候補選びに使う）。</summary>
@@ -400,6 +379,12 @@ public sealed class DlcDiagnostics
         return reached.All(r => covering.Any(c => c.Content.Equals(r.Content)));
     }
 
+    /// <summary>この prefab が参照されたときにつながるコンテンツ（取り除きの単位になる、ContentData を持つものだけ）。</summary>
+    public IReadOnlyList<EntityId> ContentsOf(EntityId target) =>
+        m_Targets.TryGetValue(target, out var list)
+            ? list.Select(r => r.Content).Distinct().Where(c => m_Contents[c].HasContentData).ToList()
+            : (IReadOnlyList<EntityId>)Array.Empty<EntityId>();
+
     private bool Reaches(EntityId target, EntityId content) =>
         m_Targets.TryGetValue(target, out var list) && list.Any(r => r.Content.Equals(content));
 
@@ -430,14 +415,14 @@ public sealed class DlcDiagnostics
 
     /// <summary>
     /// mod が取り除ける参照（<see cref="DlcRemoval.IsRemovable"/>）を全部取り除いた後でも、次の保存で要求されると予測されるコンテンツ。
-    /// 一覧だけ・DLC が有効なまま・付け替え先なしの参照が残るコンテンツがここに出る。
+    /// 一覧だけ・DLC が有効なまま・付け替え先なしの参照が残るコンテンツがここに出る（ほかの物と一緒に消える参照は除く）。
     /// </summary>
     public IReadOnlyList<DlcContent> PredictedAfterRemoval()
     {
         var reached = new HashSet<EntityId>();
         foreach (var ((target, cls), tally) in m_Classes)
         {
-            if (tally.Count == 0 || DlcRemoval.IsRemovable(cls.Action))
+            if (tally.Count == 0 || DlcRemoval.IsRemovable(cls.Action) || cls.RemovedWithAll)
             {
                 continue;
             }
@@ -455,18 +440,20 @@ public sealed class DlcDiagnostics
 
     /// <summary>
     /// DLC タブの表示単位（コンテンツ → カテゴリ）にまとめる。次の保存で要求されると予測されるコンテンツだけを並べる。
+    /// 取り除いた後も残るか（RemainsAfter）は、そのコンテンツだけを取り除いたとき（DLC タブの操作の単位）で見る。
     /// </summary>
     public IReadOnlyList<DlcContentView> BuildView()
     {
-        var after = new HashSet<EntityId>(PredictedAfterRemoval().Select(c => c.Id));
         var result = new List<DlcContentView>();
         foreach (var content in PredictedContents())
         {
             var categories = new Dictionary<(DlcCategory, DlcAction), DlcCategoryView>();
             var missing = 0;
             var loaded = 0;
+            var remainsAfter = false;
+            // このコンテンツを取り除けば一緒に消える物は、消す物の側で数える（同じ物を二重に数えない）。
             foreach (var ((target, cls), tally) in m_Classes
-                .Where(e => e.Value.Count > 0 && Reaches(e.Key.Target, content.Id))
+                .Where(e => e.Value.Count > 0 && Reaches(e.Key.Target, content.Id) && !e.Key.Class.RemovedWith.Contains(content.Id))
                 .OrderByDescending(e => e.Value.Count)
                 .ThenBy(e => m_TargetNames[e.Key.Target], StringComparer.Ordinal))
             {
@@ -478,6 +465,7 @@ public sealed class DlcDiagnostics
                 {
                     loaded += tally.Count;
                 }
+                remainsAfter |= !DlcRemoval.IsRemovable(cls.Action);
                 var key = (cls.Category, cls.Action);
                 if (!categories.TryGetValue(key, out var view))
                 {
@@ -496,7 +484,7 @@ public sealed class DlcDiagnostics
             result.Add(new DlcContentView(
                 content,
                 status,
-                after.Contains(content.Id),
+                remainsAfter,
                 categories.Values.OrderBy(c => c.Category).ThenBy(c => c.Action).ToList()));
         }
         return result;

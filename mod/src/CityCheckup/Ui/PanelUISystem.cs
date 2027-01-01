@@ -30,6 +30,9 @@ public sealed partial class PanelUISystem : UISystemBase
     // 職・世帯の集計と、経路探しの区間を締める間隔（職・世帯は実時間、経路探しは一時停止していない時間の秒）。集計は数十ミリ秒かかるので間を空ける。
     private const float ScanSeconds = 10f;
 
+    // 助言（通勤・学校・住宅・火葬場）の集計の間隔（実時間の秒）。街の作りはすぐには変わらないので、職の集計より空ける。
+    private const float NeedsScanSeconds = 60f;
+
     // 集計を止めてからこの秒数以内に再開したら、前の結果を次の区間が締まるまで表示し続ける。
     // 「見に行く」で畳んで戻るたびに 10 秒待たせないため。長く閉じていた後の古い値は出さない。
     private const float KeepResultSeconds = 60f;
@@ -39,6 +42,7 @@ public sealed partial class PanelUISystem : UISystemBase
     private SimulationSystem m_Simulation = null!;
     private CameraUpdateSystem m_Camera = null!;
     private CityScanner m_Scanner = null!;
+    private NeedsScanner m_NeedsScanner = null!;
     private LoadProbeSystem m_Probe = null!;
     private readonly LoadReport m_Report = new();
     private bool m_Open;
@@ -50,6 +54,7 @@ public sealed partial class PanelUISystem : UISystemBase
     private int m_DebugScans;
     private float m_NextRefresh;
     private float m_NextScan;
+    private float m_NextNeedsScan;
     private float m_ClosedAt;
     private ProxyAction? m_ToggleAction;
     private ValueBinding<int> m_ToggleRequests = null!;
@@ -68,6 +73,14 @@ public sealed partial class PanelUISystem : UISystemBase
             GetEntityQuery(CityScanner.CitizensDesc()),
             GetEntityQuery(CityScanner.HomelessDesc()),
             GetEntityQuery(CityScanner.MovingAwayDesc()));
+        m_NeedsScanner = new NeedsScanner(
+            World,
+            GetEntityQuery(NeedsScanner.WorkersDesc()),
+            GetEntityQuery(NeedsScanner.LearnersDesc()),
+            GetEntityQuery(NeedsScanner.SchoolsDesc()),
+            GetEntityQuery(NeedsScanner.DeathcareDesc()),
+            GetEntityQuery(Unity.Entities.ComponentType.ReadOnly<Game.Prefabs.EducationParameterData>()),
+            GetEntityQuery(Unity.Entities.ComponentType.ReadOnly<Game.Common.TimeData>()));
 
         m_Status = new ValueBinding<string>(Group, "status", "{}");
         AddBinding(m_Status);
@@ -129,6 +142,8 @@ public sealed partial class PanelUISystem : UISystemBase
         m_Report.Pathfind = null;
         m_Report.Speed = null;
         m_Report.Jobs = null;
+        m_Report.Needs = null;
+        m_NextNeedsScan = 0f;
     }
 
     protected override void OnUpdate()
@@ -176,6 +191,13 @@ public sealed partial class PanelUISystem : UISystemBase
             var watch = Stopwatch.StartNew();
             m_Scanner.Fill(m_Report);
             m_Report.ScanMilliseconds = watch.Elapsed.TotalMilliseconds;
+            if (now >= m_NextNeedsScan)
+            {
+                m_NextNeedsScan = now + NeedsScanSeconds;
+                watch.Restart();
+                m_Report.Needs = m_NeedsScanner.Scan();
+                m_Report.NeedsScanMilliseconds = watch.Elapsed.TotalMilliseconds;
+            }
             if (m_DebugReport)
             {
                 Debug.Log($"{Mod.LogPrefix} report {m_Report.ToJson(true)}");
@@ -219,6 +241,8 @@ public sealed partial class PanelUISystem : UISystemBase
             m_Report.Pathfind = null;
             m_Report.Speed = null;
             m_Report.Jobs = null;
+            m_Report.Needs = null;
+            m_NextNeedsScan = 0f;
         }
     }
 

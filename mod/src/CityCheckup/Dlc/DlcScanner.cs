@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Game.Areas;
 using Game.Buildings;
 using Game.Common;
@@ -53,6 +54,10 @@ internal sealed class DlcScanner
     private readonly Dictionary<Entity, bool> m_MissingCache = new();
     private readonly Dictionary<Entity, bool> m_BrandCandidateCache = new();
 
+    // 欠落したコンテンツの物を全部取り除いたときに消える物と、コンテンツを 1 つだけ取り除いたときに消える物（走査のたびに作り直す）。
+    private RemovalCascade m_AllRemoved;
+    private readonly List<(EntityId Content, RemovalCascade Removed)> m_RemovedByContent = new();
+
     /// <param name="world">システムが持つ参照（街の設定・統計の記録）を読むためのワールド。</param>
     /// <param name="getQuery">システムの GetEntityQuery（照会はシステムが持ち、破棄もシステムに任せる）。</param>
     public DlcScanner(World world, PrefabSystem prefabs, Func<EntityQueryDesc, EntityQuery> getQuery)
@@ -60,6 +65,7 @@ internal sealed class DlcScanner
         m_World = world;
         m_EntityManager = world.EntityManager;
         m_Prefabs = prefabs;
+        m_AllRemoved = new RemovalCascade(m_EntityManager, Array.Empty<RemovalRoot>());
 
         // prefab 側の照会。欠落した prefab は PrefabData が無効なので、有効・無効を問わず拾う。
         const EntityQueryOptions prefabOptions =
@@ -121,6 +127,7 @@ internal sealed class DlcScanner
         m_BrandCandidateCache.Clear();
         var em = m_EntityManager;
         var d = new DlcDiagnostics(ReadContents(em), ReadPrerequisites(em));
+        SimulateRemovals(d);
 
         Scan<PrefabRef>(d, PrefabRefQuery, DlcRefPath.PrefabRef, r => r.m_Prefab);
         Scan<Game.Objects.UnderConstruction>(d, m_UnderConstructionQuery, DlcRefPath.UnderConstruction, u => u.m_NewPrefab);
@@ -262,56 +269,93 @@ internal sealed class DlcScanner
     };
 
     /// <summary>
-    /// 付属物の持ち主（または持ち主の持ち主）が、同じ取り除きで消える物か。消えるなら付属物は持ち主と一緒に消えるので、数えも処理もしない。
+    /// 取り除きが直接 Deleted を付ける物（車両・単独で消せる建物と置き物・持ち主に組み直させられる付属物）を起点に、一緒に消える物をたどる。
     /// </summary>
-    /// <remarks>
-    /// 持ち主が車両・建物・置き物なら、ゲームの SubObjectSystem が持ち主の Deleted を見て子を深さ順に消す。持ち主が付属物
-    /// （Object＋Owner）のときは、SubObjectSystem が Deleted のチャンクとしては飛ばす（その上の持ち主の組み直しで消える見込み）。
-    /// 念のため取り除き側が <see cref="CollectSubObjectTree"/> で子をたどって一緒に消す。
-    /// </remarks>
     /// <param name="isTarget">取り除く対象の参照先 prefab か。</param>
-    public static bool OwnerWillBeRemoved(EntityManager em, Entity e, Func<Entity, bool> isTarget)
+    public RemovalCascade BuildCascade(Func<Entity, bool> isTarget) =>
+        new(m_EntityManager, CollectRoots(isTarget).Select(r => r.Root));
+
+    /// <summary>DLC タブで選べる取り除き（コンテンツ 1 つずつ）と、全部の取り除きで消える物を、実際の取り除きと同じ作り方で求める。</summary>
+    private void SimulateRemovals(DlcDiagnostics d)
     {
-        // 持ち主の入れ子は浅い（建物 → 付属物 → その付属物）ので、念のため段数を限る。
-        for (var depth = 0; depth < MaxOwnerDepth; depth++)
+        var all = new List<RemovalRoot>();
+        var byContent = new Dictionary<EntityId, List<RemovalRoot>>();
+        foreach (var (prefab, root) in CollectRoots(p => d.IsRelevant(ToId(p)) && MissingCached(p)))
         {
-            if (!em.HasComponent<Owner>(e))
+            all.Add(root);
+            foreach (var content in d.ContentsOf(ToId(prefab)))
             {
-                return false;
-            }
-            var owner = em.GetComponentData<Owner>(e).m_Owner;
-            if (owner == Entity.Null || !em.Exists(owner) || !em.HasComponent<PrefabRef>(owner))
-            {
-                return false;
-            }
-            var kind = HolderKindOf(em, owner);
-            if (isTarget(em.GetComponentData<PrefabRef>(owner).m_Prefab))
-            {
-                switch (kind)
+                if (!byContent.TryGetValue(content, out var roots))
                 {
-                    case DlcHolderKind.Vehicle:
-                        return true;
-                    case DlcHolderKind.SubObject:
-                        // 中間の付属物が消えるのは、取り除きがそれを処理するとき（最上位の持ち主の prefab が欠落していないとき）だけ。
-                        // 欠落していれば中間は一覧だけで残るので、さらに上の持ち主が消えるかを見る。
-                        if (CanRebuildOwner(em, owner, out _))
-                        {
-                            return true;
-                        }
-                        break;
-                    case DlcHolderKind.Building:
-                    case DlcHolderKind.PlacedObject:
-                        return IsDeletable(em, owner, kind);
+                    roots = new List<RemovalRoot>();
+                    byContent[content] = roots;
+                }
+                roots.Add(root);
+            }
+        }
+        m_AllRemoved = new RemovalCascade(m_EntityManager, all);
+        m_RemovedByContent.Clear();
+        foreach (var (content, roots) in byContent)
+        {
+            m_RemovedByContent.Add((content, new RemovalCascade(m_EntityManager, roots)));
+        }
+    }
+
+    private List<(Entity Prefab, RemovalRoot Root)> CollectRoots(Func<Entity, bool> isTarget)
+    {
+        var em = m_EntityManager;
+        var roots = new List<(Entity Prefab, RemovalRoot Root)>();
+        using var entities = PrefabRefQuery.ToEntityArray(Allocator.Temp);
+        using var refs = PrefabRefQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp);
+        for (var i = 0; i < entities.Length; i++)
+        {
+            if (!isTarget(refs[i].m_Prefab))
+            {
+                continue;
+            }
+            var e = entities[i];
+            var kind = HolderKindOf(em, e);
+            if (kind == DlcHolderKind.Vehicle)
+            {
+                // 編成ごと消す（DlcRemovalSystem）。
+                var leader = LeaderOf(em, e);
+                var layout = em.HasBuffer<Game.Vehicles.LayoutElement>(leader) ? em.GetBuffer<Game.Vehicles.LayoutElement>(leader, isReadOnly: true) : default;
+                if (!layout.IsCreated || layout.Length == 0)
+                {
+                    roots.Add((refs[i].m_Prefab, new RemovalRoot(leader, deletesDescendants: false)));
+                    continue;
+                }
+                for (var j = 0; j < layout.Length; j++)
+                {
+                    roots.Add((refs[i].m_Prefab, new RemovalRoot(layout[j].m_Vehicle, deletesDescendants: false)));
                 }
             }
-            if (kind != DlcHolderKind.SubObject)
+            else if (IsDeletable(em, e, kind))
             {
-                return false;
+                roots.Add((refs[i].m_Prefab, new RemovalRoot(e, deletesDescendants: false)));
             }
-            e = owner;
+            else if (kind == DlcHolderKind.SubObject && CanRebuildOwner(em, e, out _))
+            {
+                roots.Add((refs[i].m_Prefab, new RemovalRoot(e, deletesDescendants: true)));
+            }
         }
-        return false;
+        return roots;
     }
+
+    /// <summary>連結車両の先頭（Controller）。連結していなければその車両。</summary>
+    public static Entity LeaderOf(EntityManager em, Entity vehicle)
+    {
+        if (!em.HasComponent<Game.Vehicles.Controller>(vehicle))
+        {
+            return vehicle;
+        }
+        var controller = em.GetComponentData<Game.Vehicles.Controller>(vehicle).m_Controller;
+        return controller != Entity.Null && em.Exists(controller) ? controller : vehicle;
+    }
+
+    /// <summary>参照先がつながるコンテンツのうち、それだけを取り除いても <paramref name="removes"/> を満たすもの。</summary>
+    private List<EntityId> ContentsRemoving(IReadOnlyList<EntityId> contents, Func<RemovalCascade, bool> removes) =>
+        m_RemovedByContent.Where(r => contents.Contains(r.Content) && removes(r.Removed)).Select(r => r.Content).ToList();
 
     /// <summary>
     /// 持ち主として単独では組み直されない中間の付属物か（Object＋Owner で、建物・施設の拡張・車両・人ではない）。
@@ -570,6 +614,10 @@ internal sealed class DlcScanner
         }
         var missing = MissingCached(target);
         DlcClass cls;
+        // 保有 Entity が、ほかの物の取り除きで一緒に消えるか（全部を取り除くとき・コンテンツを 1 つだけ取り除くとき）。
+        var contents = missing ? d.ContentsOf(targetId) : Array.Empty<EntityId>();
+        var removedWithAll = false;
+        var removedWith = new List<EntityId>();
         var jump = holder;
         switch (path)
         {
@@ -577,18 +625,16 @@ internal sealed class DlcScanner
             {
                 var kind = HolderKindOf(em, holder);
                 var canAct = IsDeletable(em, holder, kind);
+                // 車両と企業は、いつも自分が起点になる。
+                if (missing && !canAct && kind is not (DlcHolderKind.Vehicle or DlcHolderKind.Company) && m_AllRemoved.Carries(holder))
+                {
+                    removedWithAll = true;
+                    removedWith = ContentsRemoving(contents, r => r.Carries(holder));
+                }
                 if (kind == DlcHolderKind.SubObject)
                 {
-                    // 持ち主ごと消え、持ち主の参照先が付属物と同じコンテンツをすべて覆うなら、持ち主の側で数える（同じ物を二重に数えない）。
-                    // 覆わない（付属物だけが別のコンテンツにつながる）なら、予測から落ちないように付属物も数える。
-                    if (missing && OwnerWillBeRemoved(em, holder, p => d.IsRelevant(ToId(p)) && MissingCached(p) && d.Covers(ToId(p), targetId)))
-                    {
-                        return;
-                    }
-                    // 取り除きと同じ判定（DlcRemovalSystem）。最上位の持ち主の prefab が欠落していれば一覧だけ。ただし、その持ち主が
-                    // 欠落したコンテンツとして取り除かれる（欠落している全コンテンツを取り除けば一緒に消える）なら取り除ける側に数える。
-                    canAct = CanRebuildOwner(em, holder, out var top)
-                        || (missing && OwnerWillBeRemoved(em, holder, p => d.IsRelevant(ToId(p)) && MissingCached(p)));
+                    // 取り除きと同じ判定（DlcRemovalSystem）。最上位の持ち主の prefab が欠落していれば、単独では取り除けない。
+                    canAct = CanRebuildOwner(em, holder, out var top);
                     // 「見に行く」では最上位の持ち主（建物など）を選ぶ。付属物そのものは選んでも情報パネルが出ない。
                     jump = top != Entity.Null ? top : em.GetComponentData<Owner>(holder).m_Owner;
                 }
@@ -597,7 +643,7 @@ internal sealed class DlcScanner
                     // 企業そのものは位置を持たないので、入居している建物を選ぶ。
                     jump = em.GetComponentData<PropertyRenter>(holder).m_Property;
                 }
-                cls = DlcRemoval.Classify(path, kind, missing, canAct);
+                cls = DlcRemoval.Classify(path, kind, missing, canAct, removedWithAll: removedWithAll, removedWith: removedWith);
                 break;
             }
             case DlcRefPath.CompanyBrand:
@@ -619,8 +665,19 @@ internal sealed class DlcScanner
                 break;
             }
             default:
-                cls = DlcRemoval.Classify(path, DlcHolderKind.Other, missing, canAct: false);
+                // 保有 Entity（建設中の建物など）が消えれば、この参照も消える。路線の車両の指定は、いつも自分で外す。
+                if (missing && path is not (DlcRefPath.VehicleModelPrimary or DlcRefPath.VehicleModelSecondary) && m_AllRemoved.Removes(holder))
+                {
+                    removedWithAll = true;
+                    removedWith = ContentsRemoving(contents, r => r.Removes(holder));
+                }
+                cls = DlcRemoval.Classify(path, DlcHolderKind.Other, missing, canAct: false, removedWithAll: removedWithAll, removedWith: removedWith);
                 break;
+        }
+        // どのコンテンツを取り除いても一緒に消えるなら、消す物の側だけで数える。
+        if (contents.Count > 0 && removedWith.Count == contents.Count)
+        {
+            return;
         }
         if (!d.Record(path, targetId, cls))
         {

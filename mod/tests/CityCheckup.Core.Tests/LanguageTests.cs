@@ -9,7 +9,7 @@ public sealed class LanguageTests
         var texts = Fixtures.HeavyCity(UiLanguage.English).Findings().Select(f => f.Text).ToList();
         Assert.AreEqual(5, texts.Count, string.Join("\n", texts));
         Assert.IsTrue(texts[2].Contains("75% of pathfinding work is \"Job search\""), texts[2]);
-        Assert.IsTrue(texts[2].Contains("Only 20% find a destination"), texts[2]);
+        Assert.IsTrue(texts[2].Contains("20% find a destination"), texts[2]);
         // 英語の文に日本語が混ざっていない（総合判定と所見のすべて）。
         foreach (var text in texts.Append(Fixtures.HeavyCity(UiLanguage.English).Verdict().Text))
         {

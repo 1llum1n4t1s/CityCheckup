@@ -19,9 +19,17 @@ mod tests {
 
     #[test]
     fn real_saves_show_entity_counts_and_references() {
-        for (var, counts) in [
-            ("COK_TEST_SAMPLE", [17601, 15154, 17839, 73445]),
-            ("COK_TEST_MICHATOWN", [107856, 95402, 57651, 673817]),
+        for (var, counts, humans) in [
+            (
+                "COK_TEST_SAMPLE",
+                [17601, 15154, 17839, 73445],
+                [Some(0), Some(17837), None],
+            ),
+            (
+                "COK_TEST_MICHATOWN",
+                [107856, 95402, 57651, 673817],
+                [Some(0), Some(57645), Some(1)],
+            ),
         ] {
             let Some(path) = std::env::var_os(var) else {
                 continue;
@@ -29,28 +37,13 @@ mod tests {
             let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
             let name = find_entry_name(&zip, ".SaveGameData").unwrap();
             let entry = zip.by_name(&name).unwrap();
-            let report = crate::save_data::analyze(entry).unwrap().render();
-            for (name, count) in ["車両", "駐車車両", "歩行者の実体", "市民データ"]
-                .iter()
-                .zip(counts)
-            {
-                assert!(
-                    report
-                        .lines()
-                        .any(|line| line.starts_with(&format!("{name}: {count}  ")))
-                );
+            let report = crate::save_data::analyze(entry).unwrap();
+            assert_eq!(report.counts, counts, "{var}");
+            for (actual, expected) in report.human_references().into_iter().zip(humans) {
+                if let Some(expected) = expected {
+                    assert_eq!(actual, expected, "{var}");
+                }
             }
-            if var == "COK_TEST_SAMPLE" {
-                assert!(report.contains("CurrentVehicle の参照\r\n  車両: 7104  人物の実体: 0"));
-                assert!(report.contains("CurrentTransport の参照\r\n  車両: 0  人物の実体: 17837"));
-                assert!(report.contains("38735 → 684995"));
-            } else {
-                assert!(report.contains("CurrentVehicle の参照\r\n  車両: 18688  人物の実体: 0"));
-                assert!(report.contains("CurrentTransport の参照\r\n  車両: 0  人物の実体: 57645"));
-                assert!(report.contains("Owner の参照\r\n  車両: 5277  人物の実体: 1"));
-                assert!(report.contains("6410643 → 3879730"));
-            }
-            assert!(report.contains("元ID → 先ID"));
         }
     }
 }

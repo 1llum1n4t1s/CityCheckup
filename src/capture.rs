@@ -29,21 +29,6 @@ pub struct CapturedReference {
     pub id: i32,
 }
 
-impl CapturedReference {
-    // 指紋は照合の候補を狭める用途。実セーブの参照が記録と合うことを確かめるテストで使う。
-    #[cfg(test)]
-    pub fn matches_payload(&self, payload: &[u8]) -> bool {
-        let Some(bytes) = payload
-            .get(self.offset as usize..)
-            .and_then(|tail| tail.get(..4))
-        else {
-            return false;
-        };
-        FrameKey::for_payload(payload).is_ok_and(|key| key == self.frame)
-            && bytes == self.id.to_le_bytes()
-    }
-}
-
 pub struct CaptureReader<R> {
     reader: R,
 }

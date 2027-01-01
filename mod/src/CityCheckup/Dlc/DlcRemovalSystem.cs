@@ -242,7 +242,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
             else if (m_OrphansBefore is not null)
             {
                 // 取り除きの後始末: 新しく持ち主を失った付属物を片付け、その反映を待ってから探し直す（状態は removing のまま）。
-                // 後始末が例外になっても探し直しへ進める（UI が「取り除いています」のまま止まらないように）。
+                // 後始末が例外になっても探し直しへ進め（UI が「取り除いています」のまま止まらないように）、付属物が残りうるので失敗として伝える。
                 try
                 {
                     CleanNewOrphans();
@@ -251,6 +251,10 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 {
                     Debug.LogError($"{Mod.LogPrefix} dlc remove cleanup failed: {e}");
                     m_OrphansBefore = null;
+                    if (m_Last is not null)
+                    {
+                        m_Last.Failed = true;
+                    }
                 }
                 m_RescanCountdown = OrphanRescanDelayFrames;
             }
@@ -444,8 +448,10 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         {
             DlcScanner.CollectSubObjectTree(em, e, tree);
         }
+        var attached = new RemovalCascade(em, orphans.Select(e => new RemovalRoot(e, deletesDescendants: true))).Attached;
         var buffer = m_EndFrameBarrier.CreateCommandBuffer();
         var cleaned = AddDeleted(buffer, tree.ToList());
+        AddDeleted(buffer, attached.ToList());
         if (m_Last is not null)
         {
             m_Last.OrphansCleaned += cleaned;
@@ -453,6 +459,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         if (m_DebugEnabled)
         {
             RecordRemoved(tree, "orphan");
+            RecordRemoved(attached, "orphanAttachedBuilding");
         }
         Debug.Log($"{Mod.LogPrefix} dlc remove cleanup: orphansCleaned={cleaned} (newly ownerless={orphans.Count}, "
             + $"descendants={tree.Count - orphans.Count}, ownerless before removal (untouched)={before.Count}) {OrphanBreakdown(orphans)}");
@@ -564,6 +571,8 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         var subObjectsOwnerMissing = 0;
         var deletes = new List<Entity>();
         var vehicles = new HashSet<Entity>();
+        // 起点（直接消す物）と一緒に消える物。走査の予測と同じ作り方。
+        var cascade = m_Scanner.BuildCascade(IsTarget);
         using (var entities = m_Scanner.PrefabRefQuery.ToEntityArray(Allocator.Temp))
         using (var refs = m_Scanner.PrefabRefQuery.ToComponentDataArray<PrefabRef>(Allocator.Temp))
         {
@@ -584,28 +593,17 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                 {
                     case DlcHolderKind.Vehicle:
                         // 連結車両は先頭（Controller）で重複を除き、編成ごと消す。
-                        var leader = e;
-                        if (em.HasComponent<Controller>(e))
-                        {
-                            var controller = em.GetComponentData<Controller>(e).m_Controller;
-                            if (controller != Entity.Null && em.Exists(controller))
-                            {
-                                leader = controller;
-                            }
-                        }
-                        vehicles.Add(leader);
+                        vehicles.Add(DlcScanner.LeaderOf(em, e));
                         break;
                     case DlcHolderKind.SubObject:
-                        if (DlcScanner.OwnerWillBeRemoved(em, e, IsTarget))
-                        {
-                            // 持ち主と一緒に消える。
-                            break;
-                        }
-                        // 走査と同じ判定（DlcScanner.CanRebuildOwner）。最上位の持ち主の prefab が欠落していて消されないなら触らない。
+                        // 起点と同じ判定（DlcScanner.BuildCascade）。最上位の持ち主の prefab が欠落していて、一緒にも消えないなら触らない。
                         if (!DlcScanner.CanRebuildOwner(em, e, out var top))
                         {
-                            subObjectsOwnerMissing++;
-                            result.SkippedOwnerMissing++;
+                            if (!cascade.Carries(e))
+                            {
+                                subObjectsOwnerMissing++;
+                                result.SkippedOwnerMissing++;
+                            }
                             break;
                         }
                         subObjects.Add(e);
@@ -617,7 +615,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
                         {
                             deletes.Add(e);
                         }
-                        else
+                        else if (!cascade.Carries(e))
                         {
                             result.SkippedAttached++;
                         }
@@ -637,7 +635,8 @@ public sealed partial class DlcRemovalSystem : UISystemBase
         foreach (var e in subObjects)
         {
             var top = subObjectTops[e];
-            if (top != Entity.Null)
+            // 一緒に消す付属建物には、組み直しを頼まない。
+            if (top != Entity.Null && !cascade.Attached.Contains(top))
             {
                 owners.Add(top);
             }
@@ -655,8 +654,12 @@ public sealed partial class DlcRemovalSystem : UISystemBase
             SendRentersUpdatedOnce(buffer, rentersUpdated, owner);
         }
 
-        // 3. 建物・置き物。
+        // 3. 建物・置き物。付属建物と施設の拡張（2 で消す付属物に付いた物も含む）は本体の一部なので、件数には足さない。
         result.Deleted += AddDeleted(buffer, deletes);
+        var attached = cascade.Attached;
+        attached.ExceptWith(deletes);
+        attached.ExceptWith(subObjectTree);
+        AddDeleted(buffer, attached.ToList());
 
         // 4. 車両（編成ごと）。
         foreach (var vehicle in vehicles)
@@ -675,6 +678,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
             RecordRemoved(subObjects, "subObject");
             RecordRemoved(subObjectTree.Except(subObjects), "subObjectChild");
             RecordRemoved(deletes, "buildingOrObject");
+            RecordRemoved(attached, "attachedBuilding");
             foreach (var vehicle in vehicles)
             {
                 var layout = em.HasBuffer<LayoutElement>(vehicle) ? em.GetBuffer<LayoutElement>(vehicle, isReadOnly: true) : default;
@@ -728,7 +732,7 @@ public sealed partial class DlcRemovalSystem : UISystemBase
 
         Debug.Log($"{Mod.LogPrefix} dlc remove '{(contentKey.Length > 0 ? contentKey : "(all missing)")}': targets={targets.Count} "
             + $"subObjects={subObjects.Count} subObjectChildren={children} subObjectsOwnerMissing={subObjectsOwnerMissing} owners={owners.Count} "
-            + $"buildingsObjects={deletes.Count} vehicleTrains={vehicles.Count} "
+            + $"buildingsObjects={deletes.Count} attachedBuildings={attached.Count} vehicleTrains={vehicles.Count} "
             + $"deleted={result.Deleted} rebranded={result.Rebranded} properties={rebrandedProperties.Count} movedAway={result.MovedAway} "
             + $"rentersUpdated={rentersUpdated.Count} routesCleared={result.RoutesCleared} "
             + $"skipped={result.Skipped} ({watch.ElapsedMilliseconds} ms)");

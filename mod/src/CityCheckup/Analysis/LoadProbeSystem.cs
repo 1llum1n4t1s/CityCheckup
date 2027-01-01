@@ -23,7 +23,6 @@ public sealed partial class LoadProbeSystem : GameSystemBase
     private PathfindResultSystem m_PathfindResults = null!;
     private readonly SpeedSampler m_Speed = new();
     private PathfindSnapshot? m_Start;
-    private double m_StartSeconds;
 
     /// <summary>パネルを開いている間だけ true にする（PanelUISystem が切り替える）。</summary>
     public bool Collecting { get; set; }
@@ -58,7 +57,6 @@ public sealed partial class LoadProbeSystem : GameSystemBase
     public void Begin()
     {
         m_Speed.Reset();
-        m_StartSeconds = UnityEngine.Time.realtimeSinceStartup;
         m_Start = Snapshot();
     }
 
@@ -70,12 +68,10 @@ public sealed partial class LoadProbeSystem : GameSystemBase
             Begin();
             return (null, null);
         }
-        var now = UnityEngine.Time.realtimeSinceStartup;
         var end = Snapshot();
         var pathfind = end.Since(m_Start);
         var speed = m_Speed.Close();
         m_Start = end;
-        m_StartSeconds = now;
         return (pathfind, speed);
     }
 
